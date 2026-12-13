@@ -9,6 +9,9 @@ services:
       NODE_ENV: production
       PORT: "3000"
       HOSTNAME: 0.0.0.0
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_SSL: ${DATABASE_SSL:-false}
+      BUSINESS_TZ: ${BUSINESS_TZ:-America/Chicago}
     ports:
       - "3000:3000"
     healthcheck:
@@ -21,3 +24,25 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+  db:
+    profiles: ["local-db"]
+    image: postgres:16-alpine
+    container_name: autotask_health_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-autotask}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env when using local-db profile}
+      POSTGRES_DB: ${POSTGRES_DB:-autotask}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-autotask} -d ${POSTGRES_DB:-autotask}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pg_data:
