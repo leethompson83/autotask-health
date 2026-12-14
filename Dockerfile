@@ -7,6 +7,7 @@ FROM node:22-slim AS builder
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
+RUN rm -rf /app/app
 ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build && mkdir -p /app/public
 

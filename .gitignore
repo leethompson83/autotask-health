@@ -235,3 +235,7 @@ tsconfig.tsbuildinfo
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# Legacy root-level Python app directory (keep src/app/ tracked)
+/app/
+/app/**
