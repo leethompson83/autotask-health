@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { ReleaseNotesSection } from "@/components/ReleaseNotesSection";
+import { RulesReferenceSection } from "@/components/RulesReferenceSection";
 
 type Flag = { code: string; severity: string; message: string };
 
@@ -121,7 +123,7 @@ function fmtDate(iso: string | null) {
 }
 
 export default function DashboardPage() {
-  const [tab, setTab] = useState<"queue" | "department" | "technicians">("queue");
+  const [tab, setTab] = useState<"queue" | "department" | "technicians" | "rules" | "releases">("queue");
   const [days, setDays] = useState<30 | 90>(30);
 
   // Filters
@@ -229,18 +231,21 @@ export default function DashboardPage() {
             <h1 className="text-xl font-bold tracking-tight">Autotask Ticket Health &amp; Metrics</h1>
             <p className="text-xs text-slate-300">Business Hours: Mon–Fri 8:00 AM–5:00 PM CT • 100% Local Rule Engine</p>
           </div>
-          <nav className="flex gap-2">
+          <nav className="flex flex-wrap gap-2">
             {(
               [
                 ["queue", "Daily Action Queue"],
                 ["department", "Department Scorecard"],
                 ["technicians", "Technician Scorecard"],
+                ["rules", "Rules & Flags"],
+                ["releases", "Release Notes"],
               ] as const
             ).map(([key, label]) => (
               <button
                 key={key}
+                type="button"
                 onClick={() => setTab(key)}
-                className={`rounded-md px-3.5 py-2 text-sm font-medium transition ${
+                className={`whitespace-nowrap shrink-0 rounded-md px-3.5 py-2 text-sm font-medium transition ${
                   tab === key ? "bg-blue-600 text-white" : "bg-slate-800 text-slate-300 hover:bg-slate-700"
                 }`}
               >
@@ -356,7 +361,18 @@ export default function DashboardPage() {
                     <th className="px-4 py-3">Status</th>
                     <th className="px-4 py-3">Stale / Age</th>
                     <th className="px-4 py-3">Last SC End</th>
-                    <th className="px-4 py-3">Flags &amp; Reasons</th>
+                    <th className="px-4 py-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span>Flags &amp; Reasons</span>
+                        <button
+                          type="button"
+                          onClick={() => setTab("rules")}
+                          className="font-medium normal-case text-blue-700 hover:underline whitespace-nowrap"
+                        >
+                          Rule guide
+                        </button>
+                      </div>
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -599,6 +615,20 @@ export default function DashboardPage() {
             </div>
           </div>
         )}
+
+        {/* TAB 4: RULES & FLAGS REFERENCE */}
+        {tab === "rules" && (
+          <RulesReferenceSection
+            onFilterQueueByFlag={(code) => {
+              setFlagCode(code);
+              setOnlyFlagged(true);
+              setTab("queue");
+            }}
+          />
+        )}
+
+        {/* TAB 5: RELEASE NOTES */}
+        {tab === "releases" && <ReleaseNotesSection />}
       </main>
 
       {/* TICKET TIMELINE SLIDE-OVER DRAWER */}
