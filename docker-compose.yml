@@ -41,13 +41,23 @@ services:
       web:
         condition: service_healthy
     command: ["node", "scripts/sync-worker.mjs"]
+    healthcheck:
+      disable: true
     environment:
       NODE_ENV: production
-      SYNC_TARGET_URL: http://web:3000
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_SSL: ${DATABASE_SSL:-false}
+      BUSINESS_TZ: ${BUSINESS_TZ:-America/Chicago}
+      AUTOTASK_API_INTEGRATION_CODE: ${AUTOTASK_API_INTEGRATION_CODE:-}
+      AUTOTASK_USERNAME: ${AUTOTASK_USERNAME:-}
+      AUTOTASK_SECRET: ${AUTOTASK_SECRET:-}
+      AUTOTASK_BASE_URL: ${AUTOTASK_BASE_URL:-}
+      EXCLUDED_QUEUES: ${EXCLUDED_QUEUES:-}
+      SYNC_TARGET_URL: ${SYNC_TARGET_URL:-http://web:3000}
       SYNC_API_SECRET: ${SYNC_API_SECRET:-}
       SYNC_INTERVAL_MINUTES: ${SYNC_INTERVAL_MINUTES:-15}
       SYNC_BUSINESS_HOURS_ONLY: ${SYNC_BUSINESS_HOURS_ONLY:-true}
-      BUSINESS_TZ: ${BUSINESS_TZ:-America/Chicago}
+      SYNC_TIMEOUT_MS: ${SYNC_TIMEOUT_MS:-600000}
 
   db:
     profiles: ["local-db"]
