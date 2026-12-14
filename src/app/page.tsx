@@ -132,6 +132,7 @@ export default function DashboardPage() {
   const [queueId, setQueueId] = useState("");
   const [statusId, setStatusId] = useState("");
   const [flagCode, setFlagCode] = useState("");
+  const [staleOnly, setStaleOnly] = useState(false);
   const [onlyFlagged, setOnlyFlagged] = useState(true);
   const [search, setSearch] = useState("");
 
@@ -168,13 +169,12 @@ export default function DashboardPage() {
     if (resourceId) params.set("resource_id", resourceId);
     if (queueId) params.set("queue_id", queueId);
     if (statusId) params.set("status_id", statusId);
-    if (flagCode) params.set("flag_code", flagCode);
 
     fetch(`/api/action-queue?${params.toString()}`)
       .then((r) => r.json())
       .then((data) => setQueueRows(Array.isArray(data) ? data : []))
       .finally(() => setLoading(false));
-  }, [tab, resourceId, queueId, statusId, flagCode, onlyFlagged]);
+  }, [tab, resourceId, queueId, statusId, onlyFlagged]);
 
   useEffect(() => {
     if (tab === "department") {
@@ -192,7 +192,7 @@ export default function DashboardPage() {
     }
   }, [tab, days]);
 
-  const filteredQueue = useMemo(() => {
+  const searchFilteredQueue = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return queueRows;
     return queueRows.filter(
@@ -205,12 +205,36 @@ export default function DashboardPage() {
   }, [queueRows, search]);
 
   const queueCounts = useMemo(() => {
-    const stale = filteredQueue.filter((r) => r.is_stale).length;
-    const drift = filteredQueue.filter((r) => (r.flags ?? []).some((f) => f.code === "SCHEDULE_DRIFT")).length;
-    const keepAlive = filteredQueue.filter((r) => (r.flags ?? []).some((f) => f.code === "KEEP_ALIVE_LOOP")).length;
-    const waitTe = filteredQueue.filter((r) => (r.flags ?? []).some((f) => f.code === "WAITING_TIME_ENTRIES")).length;
-    return { total: filteredQueue.length, stale, drift, keepAlive, waitTe };
-  }, [filteredQueue]);
+    const stale = searchFilteredQueue.filter((r) => r.is_stale).length;
+    const drift = searchFilteredQueue.filter((r) => (r.flags ?? []).some((f) => f.code === "SCHEDULE_DRIFT")).length;
+    const keepAlive = searchFilteredQueue.filter((r) => (r.flags ?? []).some((f) => f.code === "KEEP_ALIVE_LOOP")).length;
+    const waitTe = searchFilteredQueue.filter((r) => (r.flags ?? []).some((f) => f.code === "WAITING_TIME_ENTRIES")).length;
+    return { total: searchFilteredQueue.length, stale, drift, keepAlive, waitTe };
+  }, [searchFilteredQueue]);
+
+  const filteredQueue = useMemo(() => {
+    return searchFilteredQueue.filter((r) => {
+      if (staleOnly && !r.is_stale) return false;
+      if (flagCode && !(r.flags ?? []).some((f) => f.code === flagCode)) return false;
+      return true;
+    });
+  }, [searchFilteredQueue, staleOnly, flagCode]);
+
+  function toggleKpiFilter(target: "all" | "stale" | "SCHEDULE_DRIFT" | "KEEP_ALIVE_LOOP" | "WAITING_TIME_ENTRIES") {
+    if (target === "all") {
+      setStaleOnly(false);
+      setFlagCode("");
+      return;
+    }
+    if (target === "stale") {
+      const next = !staleOnly;
+      setStaleOnly(next);
+      setFlagCode("");
+      return;
+    }
+    setStaleOnly(false);
+    setFlagCode((prev) => (prev === target ? "" : target));
+  }
 
   async function openTimeline(ticketId: number) {
     setDrawerLoading(true);
@@ -260,28 +284,103 @@ export default function DashboardPage() {
         {/* TAB 1: DAILY ACTION QUEUE */}
         {tab === "queue" && (
           <div className="space-y-5">
-            {/* Summary Cards */}
+            {/* Summary Cards (Clickable Filters) */}
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
-              <div className="rounded-lg border bg-white p-4 shadow-sm">
-                <div className="text-xs font-medium text-slate-500">Shown Tickets</div>
-                <div className="mt-1 text-2xl font-bold">{queueCounts.total}</div>
-              </div>
-              <div className="rounded-lg border bg-white p-4 shadow-sm">
-                <div className="text-xs font-medium text-red-600">Stale Now</div>
-                <div className="mt-1 text-2xl font-bold text-red-700">{queueCounts.stale}</div>
-              </div>
-              <div className="rounded-lg border bg-white p-4 shadow-sm">
-                <div className="text-xs font-medium text-amber-600">Schedule Drift</div>
-                <div className="mt-1 text-2xl font-bold text-amber-700">{queueCounts.drift}</div>
-              </div>
-              <div className="rounded-lg border bg-white p-4 shadow-sm">
-                <div className="text-xs font-medium text-purple-600">Keep-Alive Loops</div>
-                <div className="mt-1 text-2xl font-bold text-purple-700">{queueCounts.keepAlive}</div>
-              </div>
-              <div className="rounded-lg border bg-white p-4 shadow-sm">
-                <div className="text-xs font-medium text-blue-600">Waiting Time Entries</div>
-                <div className="mt-1 text-2xl font-bold text-blue-700">{queueCounts.waitTe}</div>
-              </div>
+              <button
+                type="button"
+                aria-pressed={!staleOnly && !flagCode}
+                onClick={() => toggleKpiFilter("all")}
+                className={`cursor-pointer rounded-lg border p-4 text-left shadow-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-500 ${
+                  !staleOnly && !flagCode
+                    ? "border-slate-900 bg-slate-50 ring-1 ring-slate-900"
+                    : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-500">
+                  <span>Shown Tickets</span>
+                  {!staleOnly && !flagCode && <span className="text-[11px] font-semibold text-slate-700">Active</span>}
+                </div>
+                <div className="mt-1 text-2xl font-bold tabular-nums text-slate-900">
+                  {filteredQueue.length}
+                  {(staleOnly || flagCode) && (
+                    <span className="ml-1.5 text-sm font-normal text-slate-400">/ {queueCounts.total}</span>
+                  )}
+                </div>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={staleOnly}
+                onClick={() => toggleKpiFilter("stale")}
+                className={`cursor-pointer rounded-lg border p-4 text-left shadow-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 ${
+                  staleOnly
+                    ? "border-red-600 bg-red-50/70 ring-1 ring-red-600"
+                    : "border-slate-200 bg-white hover:border-red-300 hover:bg-red-50/30"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 text-xs font-medium text-red-600">
+                  <span>Stale Now</span>
+                  {staleOnly && <span className="text-[11px] font-semibold text-red-700">Filtered</span>}
+                </div>
+                <div className="mt-1 text-2xl font-bold tabular-nums text-red-700">{queueCounts.stale}</div>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={flagCode === "SCHEDULE_DRIFT"}
+                onClick={() => toggleKpiFilter("SCHEDULE_DRIFT")}
+                className={`cursor-pointer rounded-lg border p-4 text-left shadow-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
+                  flagCode === "SCHEDULE_DRIFT"
+                    ? "border-amber-600 bg-amber-50/70 ring-1 ring-amber-600"
+                    : "border-slate-200 bg-white hover:border-amber-300 hover:bg-amber-50/30"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 text-xs font-medium text-amber-600">
+                  <span>Schedule Drift</span>
+                  {flagCode === "SCHEDULE_DRIFT" && (
+                    <span className="text-[11px] font-semibold text-amber-700">Filtered</span>
+                  )}
+                </div>
+                <div className="mt-1 text-2xl font-bold tabular-nums text-amber-700">{queueCounts.drift}</div>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={flagCode === "KEEP_ALIVE_LOOP"}
+                onClick={() => toggleKpiFilter("KEEP_ALIVE_LOOP")}
+                className={`cursor-pointer rounded-lg border p-4 text-left shadow-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-500 ${
+                  flagCode === "KEEP_ALIVE_LOOP"
+                    ? "border-purple-600 bg-purple-50/70 ring-1 ring-purple-600"
+                    : "border-slate-200 bg-white hover:border-purple-300 hover:bg-purple-50/30"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 text-xs font-medium text-purple-600">
+                  <span>Keep-Alive Loops</span>
+                  {flagCode === "KEEP_ALIVE_LOOP" && (
+                    <span className="text-[11px] font-semibold text-purple-700">Filtered</span>
+                  )}
+                </div>
+                <div className="mt-1 text-2xl font-bold tabular-nums text-purple-700">{queueCounts.keepAlive}</div>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={flagCode === "WAITING_TIME_ENTRIES"}
+                onClick={() => toggleKpiFilter("WAITING_TIME_ENTRIES")}
+                className={`cursor-pointer rounded-lg border p-4 text-left shadow-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                  flagCode === "WAITING_TIME_ENTRIES"
+                    ? "border-blue-600 bg-blue-50/70 ring-1 ring-blue-600"
+                    : "border-slate-200 bg-white hover:border-blue-300 hover:bg-blue-50/30"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 text-xs font-medium text-blue-600">
+                  <span>Waiting Time Entries</span>
+                  {flagCode === "WAITING_TIME_ENTRIES" && (
+                    <span className="text-[11px] font-semibold text-blue-700">Filtered</span>
+                  )}
+                </div>
+                <div className="mt-1 text-2xl font-bold tabular-nums text-blue-700">{queueCounts.waitTe}</div>
+              </button>
             </div>
 
             {/* Filter Bar */}
@@ -325,7 +424,10 @@ export default function DashboardPage() {
               </select>
               <select
                 value={flagCode}
-                onChange={(e) => setFlagCode(e.target.value)}
+                onChange={(e) => {
+                  setStaleOnly(false);
+                  setFlagCode(e.target.value);
+                }}
                 className="rounded-md border border-slate-300 px-3 py-1.5 text-sm"
               >
                 <option value="">All Flags</option>
@@ -620,6 +722,7 @@ export default function DashboardPage() {
         {tab === "rules" && (
           <RulesReferenceSection
             onFilterQueueByFlag={(code) => {
+              setStaleOnly(false);
               setFlagCode(code);
               setOnlyFlagged(true);
               setTab("queue");
