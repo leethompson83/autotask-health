@@ -263,6 +263,15 @@ export async function ensureSchema(): Promise<void> {
       holiday_date DATE PRIMARY KEY,
       name TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS sync_state (
+      sync_key TEXT PRIMARY KEY,
+      last_synced_at TIMESTAMPTZ,
+      last_reference_refresh_at TIMESTAMPTZ,
+      last_status TEXT,
+      last_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
   `;
 
   await queryPg(ddl);

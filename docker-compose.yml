@@ -12,6 +12,12 @@ services:
       DATABASE_URL: ${DATABASE_URL:-}
       DATABASE_SSL: ${DATABASE_SSL:-false}
       BUSINESS_TZ: ${BUSINESS_TZ:-America/Chicago}
+      AUTOTASK_API_INTEGRATION_CODE: ${AUTOTASK_API_INTEGRATION_CODE:-}
+      AUTOTASK_USERNAME: ${AUTOTASK_USERNAME:-}
+      AUTOTASK_SECRET: ${AUTOTASK_SECRET:-}
+      AUTOTASK_BASE_URL: ${AUTOTASK_BASE_URL:-}
+      EXCLUDED_QUEUES: ${EXCLUDED_QUEUES:-}
+      SYNC_API_SECRET: ${SYNC_API_SECRET:-}
     ports:
       - "3000:3000"
     healthcheck:
@@ -24,6 +30,24 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: autotask_health_worker
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+    command: ["node", "scripts/sync-worker.mjs"]
+    environment:
+      NODE_ENV: production
+      SYNC_TARGET_URL: http://web:3000
+      SYNC_API_SECRET: ${SYNC_API_SECRET:-}
+      SYNC_INTERVAL_MINUTES: ${SYNC_INTERVAL_MINUTES:-15}
+      SYNC_BUSINESS_HOURS_ONLY: ${SYNC_BUSINESS_HOURS_ONLY:-true}
+      BUSINESS_TZ: ${BUSINESS_TZ:-America/Chicago}
 
   db:
     profiles: ["local-db"]
