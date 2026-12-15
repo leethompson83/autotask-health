@@ -7,9 +7,26 @@ declare global {
   var __autotaskPgDevCooldownUntil: number | undefined;
   // eslint-disable-next-line no-var
   var __autotaskPgDevWarned: boolean | undefined;
+  // eslint-disable-next-line no-var
+  var __autotaskSchemaEnsured: boolean | undefined;
+  // eslint-disable-next-line no-var
+  var __autotaskSchemaPromise: Promise<void> | undefined;
 }
 
 const DEV_UNREACHABLE_COOLDOWN_MS = 60_000;
+
+const SAFE_PG_MESSAGE_CODES = new Set([
+  "42703", // undefined_column
+  "42P01", // undefined_table
+  "42P10", // invalid_column_reference (e.g. ON CONFLICT target)
+  "42601", // syntax_error
+  "42804", // datatype_mismatch
+  "42883", // undefined_function
+  "22P02", // invalid_text_representation
+  "23502", // not_null_violation
+  "23503", // foreign_key_violation
+  "23505", // unique_violation
+]);
 
 export function isPostgresConfigured(): boolean {
   const url = process.env.DATABASE_URL?.trim();
@@ -71,6 +88,51 @@ export function isPostgresConnectionError(err: unknown): boolean {
   return inspect(err);
 }
 
+function summarizeSql(sql?: string): string {
+  if (!sql) return "unnamed";
+  const singleLine = sql.replace(/\s+/g, " ").trim();
+  return singleLine.length > 90 ? `${singleLine.slice(0, 90)}...` : singleLine;
+}
+
+function formatPgErrorLog(
+  kind: "Query" | "Transaction",
+  err: unknown,
+  label?: string,
+  sql?: string
+): string {
+  const rec =
+    typeof err === "object" && err !== null
+      ? (err as {
+          code?: unknown;
+          message?: unknown;
+          table?: unknown;
+          column?: unknown;
+          constraint?: unknown;
+        })
+      : {};
+  const code = typeof rec.code === "string" ? rec.code : "UNKNOWN";
+  const contextLabel = label ? label : summarizeSql(sql);
+
+  const parts = [`code=${code}`, `query=${contextLabel}`];
+  if (typeof rec.table === "string" && rec.table) {
+    parts.push(`table=${rec.table}`);
+  }
+  if (typeof rec.column === "string" && rec.column) {
+    parts.push(`column=${rec.column}`);
+  }
+  if (typeof rec.constraint === "string" && rec.constraint) {
+    parts.push(`constraint=${rec.constraint}`);
+  }
+
+  let detail = "";
+  if (SAFE_PG_MESSAGE_CODES.has(code) && typeof rec.message === "string" && rec.message.trim()) {
+    const cleanMsg = rec.message.replace(/\s+/g, " ").trim().slice(0, 220);
+    detail = `: ${cleanMsg}`;
+  }
+
+  return `[pg] ${kind} failed (${parts.join(", ")})${detail}`;
+}
+
 function createPool(): Pool {
   const connectionString = process.env.DATABASE_URL?.trim();
   if (!connectionString) {
@@ -111,7 +173,8 @@ export function getPool(): Pool {
 
 export async function queryPg<T extends QueryResultRow = QueryResultRow>(
   text: string,
-  params: unknown[] = []
+  params: unknown[] = [],
+  label?: string
 ): Promise<QueryResult<T>> {
   const pool = getPool();
   try {
@@ -120,17 +183,16 @@ export async function queryPg<T extends QueryResultRow = QueryResultRow>(
     if (process.env.NODE_ENV !== "production" && isPostgresConnectionError(err)) {
       markDevPostgresUnreachable();
     } else {
-      const code =
-        typeof err === "object" && err !== null && "code" in err
-          ? String((err as { code?: unknown }).code)
-          : "UNKNOWN";
-      console.error(`[pg] Query failed (code=${code})`);
+      console.error(formatPgErrorLog("Query", err, label, text));
     }
     throw new Error("Database query failed", { cause: err });
   }
 }
 
-export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+export async function withTransaction<T>(
+  fn: (client: PoolClient) => Promise<T>,
+  label?: string
+): Promise<T> {
   const pool = getPool();
   const client = await pool.connect();
   try {
@@ -147,11 +209,7 @@ export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>)
     if (process.env.NODE_ENV !== "production" && isPostgresConnectionError(err)) {
       markDevPostgresUnreachable();
     } else {
-      const code =
-        typeof err === "object" && err !== null && "code" in err
-          ? String((err as { code?: unknown }).code)
-          : "UNKNOWN";
-      console.error(`[pg] Transaction failed (code=${code})`);
+      console.error(formatPgErrorLog("Transaction", err, label));
     }
     throw new Error("Database transaction failed", { cause: err });
   } finally {
@@ -159,128 +217,233 @@ export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>)
   }
 }
 
+const BASE_TABLES_DDL = `
+  CREATE TABLE IF NOT EXISTS autotask_picklists (
+    id SERIAL PRIMARY KEY,
+    entity_name TEXT NOT NULL,
+    field_name TEXT NOT NULL,
+    value_id BIGINT NOT NULL,
+    label TEXT NOT NULL,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    status_bucket TEXT,
+    UNIQUE (entity_name, field_name, value_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS companies (
+    id BIGINT PRIMARY KEY,
+    company_name TEXT NOT NULL,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE
+  );
+
+  CREATE TABLE IF NOT EXISTS resources (
+    id BIGINT PRIMARY KEY,
+    first_name TEXT,
+    last_name TEXT,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    is_system_account BOOLEAN NOT NULL DEFAULT FALSE
+  );
+
+  CREATE TABLE IF NOT EXISTS tickets (
+    id BIGINT PRIMARY KEY,
+    ticket_number TEXT NOT NULL,
+    title TEXT NOT NULL,
+    company_id BIGINT,
+    queue_id BIGINT,
+    status_id INTEGER NOT NULL,
+    assigned_resource_id BIGINT,
+    create_date TIMESTAMPTZ NOT NULL,
+    completed_date TIMESTAMPTZ,
+    reopened_count INTEGER NOT NULL DEFAULT 0,
+    first_response_resource_id BIGINT,
+    first_response_biz_minutes INTEGER
+  );
+
+  CREATE TABLE IF NOT EXISTS ticket_notes (
+    id BIGINT PRIMARY KEY,
+    ticket_id BIGINT NOT NULL,
+    creator_resource_id BIGINT,
+    note_type_id INTEGER,
+    publish_id INTEGER,
+    title TEXT,
+    description TEXT,
+    create_date_time TIMESTAMPTZ NOT NULL,
+    is_automated_system BOOLEAN NOT NULL DEFAULT FALSE
+  );
+
+  CREATE TABLE IF NOT EXISTS time_entries (
+    id BIGINT PRIMARY KEY,
+    ticket_id BIGINT NOT NULL,
+    resource_id BIGINT,
+    date_worked TIMESTAMPTZ NOT NULL,
+    start_date_time TIMESTAMPTZ,
+    end_date_time TIMESTAMPTZ,
+    hours_worked DOUBLE PRECISION NOT NULL DEFAULT 0,
+    summary_notes TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS service_calls (
+    id BIGINT PRIMARY KEY,
+    status_id INTEGER NOT NULL,
+    is_canceled BOOLEAN NOT NULL DEFAULT FALSE,
+    start_date_time TIMESTAMPTZ NOT NULL,
+    end_date_time TIMESTAMPTZ NOT NULL,
+    description TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS service_call_tickets (
+    service_call_id BIGINT NOT NULL,
+    ticket_id BIGINT NOT NULL,
+    PRIMARY KEY (service_call_id, ticket_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS ticket_state_history (
+    id BIGSERIAL PRIMARY KEY,
+    ticket_id BIGINT NOT NULL,
+    status_id INTEGER NOT NULL,
+    assigned_resource_id BIGINT,
+    started_at TIMESTAMPTZ NOT NULL,
+    ended_at TIMESTAMPTZ,
+    business_minutes INTEGER
+  );
+
+  CREATE TABLE IF NOT EXISTS daily_ticket_snapshots (
+    id BIGSERIAL PRIMARY KEY,
+    snapshot_date DATE NOT NULL,
+    ticket_id BIGINT NOT NULL,
+    assigned_resource_id BIGINT,
+    status_id INTEGER NOT NULL,
+    is_stale BOOLEAN NOT NULL DEFAULT FALSE,
+    flags JSONB NOT NULL DEFAULT '[]'::jsonb
+  );
+
+  CREATE TABLE IF NOT EXISTS company_holidays (
+    holiday_date DATE PRIMARY KEY,
+    name TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS app_sync_state (
+    sync_key TEXT PRIMARY KEY,
+    last_synced_at TIMESTAMPTZ,
+    last_reference_refresh_at TIMESTAMPTZ,
+    last_status TEXT,
+    last_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
+`;
+
+// Non-destructive, idempotent column migrations so existing production tables
+// created by earlier schemas always have every column queried by this app.
+const COLUMN_MIGRATIONS_DDL = `
+  ALTER TABLE autotask_picklists
+    ADD COLUMN IF NOT EXISTS entity_name TEXT,
+    ADD COLUMN IF NOT EXISTS field_name TEXT,
+    ADD COLUMN IF NOT EXISTS value_id BIGINT,
+    ADD COLUMN IF NOT EXISTS label TEXT,
+    ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    ADD COLUMN IF NOT EXISTS status_bucket TEXT;
+
+  ALTER TABLE companies
+    ADD COLUMN IF NOT EXISTS company_name TEXT,
+    ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+
+  ALTER TABLE resources
+    ADD COLUMN IF NOT EXISTS first_name TEXT,
+    ADD COLUMN IF NOT EXISTS last_name TEXT,
+    ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    ADD COLUMN IF NOT EXISTS is_system_account BOOLEAN NOT NULL DEFAULT FALSE;
+
+  ALTER TABLE tickets
+    ADD COLUMN IF NOT EXISTS ticket_number TEXT,
+    ADD COLUMN IF NOT EXISTS title TEXT,
+    ADD COLUMN IF NOT EXISTS company_id BIGINT,
+    ADD COLUMN IF NOT EXISTS queue_id BIGINT,
+    ADD COLUMN IF NOT EXISTS status_id INTEGER,
+    ADD COLUMN IF NOT EXISTS assigned_resource_id BIGINT,
+    ADD COLUMN IF NOT EXISTS create_date TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS completed_date TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS reopened_count INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS first_response_resource_id BIGINT,
+    ADD COLUMN IF NOT EXISTS first_response_biz_minutes INTEGER;
+
+  ALTER TABLE ticket_notes
+    ADD COLUMN IF NOT EXISTS ticket_id BIGINT,
+    ADD COLUMN IF NOT EXISTS creator_resource_id BIGINT,
+    ADD COLUMN IF NOT EXISTS note_type_id INTEGER,
+    ADD COLUMN IF NOT EXISTS publish_id INTEGER,
+    ADD COLUMN IF NOT EXISTS title TEXT,
+    ADD COLUMN IF NOT EXISTS description TEXT,
+    ADD COLUMN IF NOT EXISTS create_date_time TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS is_automated_system BOOLEAN NOT NULL DEFAULT FALSE;
+
+  ALTER TABLE time_entries
+    ADD COLUMN IF NOT EXISTS ticket_id BIGINT,
+    ADD COLUMN IF NOT EXISTS resource_id BIGINT,
+    ADD COLUMN IF NOT EXISTS date_worked TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS start_date_time TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS end_date_time TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS hours_worked DOUBLE PRECISION NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS summary_notes TEXT;
+
+  ALTER TABLE service_calls
+    ADD COLUMN IF NOT EXISTS status_id INTEGER,
+    ADD COLUMN IF NOT EXISTS is_canceled BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS start_date_time TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS end_date_time TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS description TEXT;
+
+  ALTER TABLE service_call_tickets
+    ADD COLUMN IF NOT EXISTS service_call_id BIGINT,
+    ADD COLUMN IF NOT EXISTS ticket_id BIGINT;
+
+  ALTER TABLE ticket_state_history
+    ADD COLUMN IF NOT EXISTS ticket_id BIGINT,
+    ADD COLUMN IF NOT EXISTS status_id INTEGER,
+    ADD COLUMN IF NOT EXISTS assigned_resource_id BIGINT,
+    ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS ended_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS business_minutes INTEGER;
+
+  ALTER TABLE daily_ticket_snapshots
+    ADD COLUMN IF NOT EXISTS snapshot_date DATE,
+    ADD COLUMN IF NOT EXISTS ticket_id BIGINT,
+    ADD COLUMN IF NOT EXISTS assigned_resource_id BIGINT,
+    ADD COLUMN IF NOT EXISTS status_id INTEGER,
+    ADD COLUMN IF NOT EXISTS is_stale BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS flags JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+  ALTER TABLE company_holidays
+    ADD COLUMN IF NOT EXISTS holiday_date DATE,
+    ADD COLUMN IF NOT EXISTS name TEXT;
+
+  ALTER TABLE app_sync_state
+    ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS last_reference_refresh_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS last_status TEXT,
+    ADD COLUMN IF NOT EXISTS last_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+`;
+
 export async function ensureSchema(): Promise<void> {
-  const ddl = `
-    CREATE TABLE IF NOT EXISTS autotask_picklists (
-      id SERIAL PRIMARY KEY,
-      entity_name TEXT NOT NULL,
-      field_name TEXT NOT NULL,
-      value_id BIGINT NOT NULL,
-      label TEXT NOT NULL,
-      is_active BOOLEAN NOT NULL DEFAULT TRUE,
-      status_bucket TEXT,
-      UNIQUE (entity_name, field_name, value_id)
-    );
+  await queryPg(BASE_TABLES_DDL, [], "ensure_schema_tables");
+  await queryPg(COLUMN_MIGRATIONS_DDL, [], "ensure_schema_columns");
+  globalThis.__autotaskSchemaEnsured = true;
+}
 
-    CREATE TABLE IF NOT EXISTS companies (
-      id BIGINT PRIMARY KEY,
-      company_name TEXT NOT NULL,
-      is_active BOOLEAN NOT NULL DEFAULT TRUE
-    );
-
-    CREATE TABLE IF NOT EXISTS resources (
-      id BIGINT PRIMARY KEY,
-      first_name TEXT,
-      last_name TEXT,
-      is_active BOOLEAN NOT NULL DEFAULT TRUE,
-      is_system_account BOOLEAN NOT NULL DEFAULT FALSE
-    );
-
-    CREATE TABLE IF NOT EXISTS tickets (
-      id BIGINT PRIMARY KEY,
-      ticket_number TEXT NOT NULL,
-      title TEXT NOT NULL,
-      company_id BIGINT,
-      queue_id BIGINT,
-      status_id INTEGER NOT NULL,
-      assigned_resource_id BIGINT,
-      create_date TIMESTAMPTZ NOT NULL,
-      completed_date TIMESTAMPTZ,
-      reopened_count INTEGER NOT NULL DEFAULT 0,
-      first_response_resource_id BIGINT,
-      first_response_biz_minutes INTEGER
-    );
-
-    CREATE TABLE IF NOT EXISTS ticket_notes (
-      id BIGINT PRIMARY KEY,
-      ticket_id BIGINT NOT NULL,
-      creator_resource_id BIGINT,
-      note_type_id INTEGER,
-      publish_id INTEGER,
-      title TEXT,
-      description TEXT,
-      create_date_time TIMESTAMPTZ NOT NULL,
-      is_automated_system BOOLEAN NOT NULL DEFAULT FALSE
-    );
-
-    CREATE TABLE IF NOT EXISTS time_entries (
-      id BIGINT PRIMARY KEY,
-      ticket_id BIGINT NOT NULL,
-      resource_id BIGINT,
-      date_worked TIMESTAMPTZ NOT NULL,
-      start_date_time TIMESTAMPTZ,
-      end_date_time TIMESTAMPTZ,
-      hours_worked DOUBLE PRECISION NOT NULL DEFAULT 0,
-      summary_notes TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS service_calls (
-      id BIGINT PRIMARY KEY,
-      status_id INTEGER NOT NULL,
-      is_canceled BOOLEAN NOT NULL DEFAULT FALSE,
-      start_date_time TIMESTAMPTZ NOT NULL,
-      end_date_time TIMESTAMPTZ NOT NULL,
-      description TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS service_call_tickets (
-      service_call_id BIGINT NOT NULL,
-      ticket_id BIGINT NOT NULL,
-      PRIMARY KEY (service_call_id, ticket_id)
-    );
-
-    CREATE TABLE IF NOT EXISTS ticket_state_history (
-      id BIGSERIAL PRIMARY KEY,
-      ticket_id BIGINT NOT NULL,
-      status_id INTEGER NOT NULL,
-      assigned_resource_id BIGINT,
-      started_at TIMESTAMPTZ NOT NULL,
-      ended_at TIMESTAMPTZ,
-      business_minutes INTEGER
-    );
-
-    CREATE TABLE IF NOT EXISTS daily_ticket_snapshots (
-      id BIGSERIAL PRIMARY KEY,
-      snapshot_date DATE NOT NULL,
-      ticket_id BIGINT NOT NULL,
-      assigned_resource_id BIGINT,
-      status_id INTEGER NOT NULL,
-      is_stale BOOLEAN NOT NULL DEFAULT FALSE,
-      flags JSONB NOT NULL DEFAULT '[]'::jsonb
-    );
-
-    CREATE TABLE IF NOT EXISTS company_holidays (
-      holiday_date DATE PRIMARY KEY,
-      name TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS sync_state (
-      sync_key TEXT PRIMARY KEY,
-      last_synced_at TIMESTAMPTZ,
-      last_reference_refresh_at TIMESTAMPTZ,
-      last_status TEXT,
-      last_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `;
-
-  await queryPg(ddl);
+export async function ensureSchemaOnce(): Promise<void> {
+  if (globalThis.__autotaskSchemaEnsured) return;
+  if (!globalThis.__autotaskSchemaPromise) {
+    globalThis.__autotaskSchemaPromise = ensureSchema().catch((err) => {
+      globalThis.__autotaskSchemaPromise = undefined;
+      throw err;
+    });
+  }
+  await globalThis.__autotaskSchemaPromise;
 }
 
 export async function checkPostgresHealth(): Promise<boolean> {
   if (!isPostgresConfigured() || isDevPostgresInCooldown()) return false;
   try {
-    await queryPg("SELECT 1 AS ok");
+    await queryPg("SELECT 1 AS ok", [], "health_check");
     return true;
   } catch {
     return false;

@@ -1,5 +1,5 @@
 import { businessMinutesBetween } from "./businessHours";
-import { ensureSchema, getPool, queryPg, withTransaction } from "./db";
+import { ensureSchema, ensureSchemaOnce, getPool, queryPg, withTransaction } from "./db";
 import { DONE_STATUS_IDS, FLAG_CODES, STATUS_RULES } from "./rulesConfig";
 import {
   evaluateTicketHealth,
@@ -234,15 +234,20 @@ async function fetchLookupMaps() {
       `SELECT entity_name, field_name, value_id, label, is_active, status_bucket
        FROM autotask_picklists
        WHERE entity_name = $1 AND field_name IN ($2, $3)`,
-      ["Tickets", "status", "queueID"]
+      ["Tickets", "status", "queueID"],
+      "lookup_picklists"
     ),
     queryPg<ResourceRow>(
       `SELECT id, first_name, last_name, is_active, is_system_account
-       FROM resources`
+       FROM resources`,
+      [],
+      "lookup_resources"
     ),
     queryPg<CompanyRow>(
       `SELECT id, company_name, is_active
-       FROM companies`
+       FROM companies`,
+      [],
+      "lookup_companies"
     ),
   ]);
 
@@ -286,14 +291,16 @@ async function fetchTicketRelations(ticketIds: number[]) {
        FROM ticket_notes
        WHERE ticket_id = ANY($1::bigint[])
        ORDER BY create_date_time ASC`,
-      [ticketIds]
+      [ticketIds],
+      "relations_ticket_notes"
     ),
     queryPg<TimeEntryRow>(
       `SELECT id, ticket_id, resource_id, date_worked, start_date_time, end_date_time, hours_worked, summary_notes
        FROM time_entries
        WHERE ticket_id = ANY($1::bigint[])
        ORDER BY date_worked ASC`,
-      [ticketIds]
+      [ticketIds],
+      "relations_time_entries"
     ),
     queryPg<ServiceCallRow>(
       `SELECT sc.id, sct.ticket_id, sc.status_id, sc.is_canceled, sc.start_date_time, sc.end_date_time, sc.description
@@ -301,14 +308,16 @@ async function fetchTicketRelations(ticketIds: number[]) {
        INNER JOIN service_call_tickets sct ON sct.service_call_id = sc.id
        WHERE sct.ticket_id = ANY($1::bigint[])
        ORDER BY sc.start_date_time ASC`,
-      [ticketIds]
+      [ticketIds],
+      "relations_service_calls"
     ),
     queryPg<{ ticket_id: string | number; started_at: Date | string }>(
       `SELECT DISTINCT ON (ticket_id) ticket_id, started_at
        FROM ticket_state_history
        WHERE ticket_id = ANY($1::bigint[]) AND ended_at IS NULL
        ORDER BY ticket_id, started_at DESC`,
-      [ticketIds]
+      [ticketIds],
+      "relations_open_state_history"
     ),
   ]);
 
@@ -345,32 +354,39 @@ async function fetchTicketRelations(ticketIds: number[]) {
 }
 
 export async function fetchFilterOptionsFromPg() {
+  await ensureSchemaOnce();
   const [queuesRes, statusesRes, resourcesRes, companiesRes] = await Promise.all([
     queryPg<PicklistRow>(
       `SELECT value_id, label
        FROM autotask_picklists
        WHERE entity_name = $1 AND field_name = $2 AND is_active = TRUE
        ORDER BY label ASC`,
-      ["Tickets", "queueID"]
+      ["Tickets", "queueID"],
+      "filter_options_queues"
     ),
     queryPg<PicklistRow>(
       `SELECT value_id, label, status_bucket
        FROM autotask_picklists
        WHERE entity_name = $1 AND field_name = $2 AND is_active = TRUE
        ORDER BY label ASC`,
-      ["Tickets", "status"]
+      ["Tickets", "status"],
+      "filter_options_statuses"
     ),
     queryPg<ResourceRow>(
       `SELECT id, first_name, last_name
        FROM resources
        WHERE is_active = TRUE AND is_system_account = FALSE
-       ORDER BY first_name ASC, last_name ASC`
+       ORDER BY first_name ASC, last_name ASC`,
+      [],
+      "filter_options_resources"
     ),
     queryPg<CompanyRow>(
       `SELECT id, company_name
        FROM companies
        WHERE is_active = TRUE
-       ORDER BY company_name ASC`
+       ORDER BY company_name ASC`,
+      [],
+      "filter_options_companies"
     ),
   ]);
 
@@ -406,6 +422,7 @@ export interface PgActionQueueQuery {
 }
 
 export async function fetchActionQueueFromPg(query: PgActionQueueQuery = {}) {
+  await ensureSchemaOnce();
   const now = new Date();
   const onlyFlagged = query.onlyFlagged ?? true;
   const doneIds = [...DONE_STATUS_IDS];
@@ -436,7 +453,8 @@ export async function fetchActionQueueFromPg(query: PgActionQueueQuery = {}) {
               create_date, completed_date, reopened_count, first_response_resource_id, first_response_biz_minutes
        FROM tickets
        WHERE ${conditions.join(" AND ")}`,
-      params
+      params,
+      "action_queue_tickets"
     ),
     fetchLookupMaps(),
     fetchHolidays(),
@@ -490,13 +508,15 @@ export async function fetchActionQueueFromPg(query: PgActionQueueQuery = {}) {
 }
 
 export async function fetchTicketTimelineFromPg(ticketId: number) {
+  await ensureSchemaOnce();
   const now = new Date();
   const ticketRes = await queryPg<TicketRow>(
     `SELECT id, ticket_number, title, company_id, queue_id, status_id, assigned_resource_id,
             create_date, completed_date, reopened_count, first_response_resource_id, first_response_biz_minutes
      FROM tickets
      WHERE id = $1`,
-    [ticketId]
+    [ticketId],
+    "timeline_ticket"
   );
 
   if (ticketRes.rows.length === 0) return null;
@@ -511,7 +531,8 @@ export async function fetchTicketTimelineFromPg(ticketId: number) {
        FROM ticket_state_history
        WHERE ticket_id = $1
        ORDER BY started_at ASC`,
-      [ticket.id]
+      [ticket.id],
+      "timeline_state_history"
     ),
   ]);
 
@@ -611,6 +632,7 @@ export async function fetchTicketTimelineFromPg(ticketId: number) {
 }
 
 export async function fetchDepartmentScorecardFromPg(days: number = 30) {
+  await ensureSchemaOnce();
   const now = new Date();
   const cutoff = new Date(now.getTime() - days * 86400_000);
   const doneIds = [...DONE_STATUS_IDS];
@@ -621,27 +643,31 @@ export async function fetchDepartmentScorecardFromPg(days: number = 30) {
               create_date, completed_date, reopened_count, first_response_resource_id, first_response_biz_minutes
        FROM tickets
        WHERE create_date >= $1::timestamptz`,
-      [cutoff.toISOString()]
+      [cutoff.toISOString()],
+      "dept_scorecard_created"
     ),
     queryPg<TicketRow>(
       `SELECT id, ticket_number, title, company_id, queue_id, status_id, assigned_resource_id,
               create_date, completed_date, reopened_count, first_response_resource_id, first_response_biz_minutes
        FROM tickets
        WHERE completed_date IS NOT NULL AND completed_date >= $1::timestamptz`,
-      [cutoff.toISOString()]
+      [cutoff.toISOString()],
+      "dept_scorecard_completed"
     ),
     queryPg<StateHistoryRow>(
       `SELECT id, ticket_id, status_id, assigned_resource_id, started_at, ended_at, business_minutes
        FROM ticket_state_history
        WHERE ended_at IS NULL OR ended_at >= $1::timestamptz`,
-      [cutoff.toISOString()]
+      [cutoff.toISOString()],
+      "dept_scorecard_intervals"
     ),
     queryPg<TicketRow>(
       `SELECT id, ticket_number, title, company_id, queue_id, status_id, assigned_resource_id,
               create_date, completed_date, reopened_count, first_response_resource_id, first_response_biz_minutes
        FROM tickets
        WHERE NOT (status_id = ANY($1::int[]))`,
-      [doneIds]
+      [doneIds],
+      "dept_scorecard_open"
     ),
     fetchLookupMaps(),
     fetchHolidays(),
@@ -747,6 +773,7 @@ export async function fetchDepartmentScorecardFromPg(days: number = 30) {
 }
 
 export async function fetchTechnicianScorecardFromPg(days: number = 30) {
+  await ensureSchemaOnce();
   const now = new Date();
   const cutoff = new Date(now.getTime() - days * 86400_000);
   const cutoffDateStr = cutoff.toISOString().slice(0, 10);
@@ -756,13 +783,16 @@ export async function fetchTechnicianScorecardFromPg(days: number = 30) {
     queryPg<ResourceRow>(
       `SELECT id, first_name, last_name, is_active, is_system_account
        FROM resources
-       WHERE is_active = TRUE AND is_system_account = FALSE`
+       WHERE is_active = TRUE AND is_system_account = FALSE`,
+      [],
+      "tech_scorecard_resources"
     ),
     queryPg<TimeEntryRow>(
       `SELECT id, ticket_id, resource_id, date_worked, start_date_time, end_date_time, hours_worked, summary_notes
        FROM time_entries
        WHERE date_worked >= $1::timestamptz AND resource_id IS NOT NULL`,
-      [cutoff.toISOString()]
+      [cutoff.toISOString()],
+      "tech_scorecard_time_entries"
     ),
     queryPg<TicketRow>(
       `SELECT id, ticket_number, title, company_id, queue_id, status_id, assigned_resource_id,
@@ -771,7 +801,8 @@ export async function fetchTechnicianScorecardFromPg(days: number = 30) {
        WHERE create_date >= $1::timestamptz
          AND first_response_resource_id IS NOT NULL
          AND first_response_biz_minutes IS NOT NULL`,
-      [cutoff.toISOString()]
+      [cutoff.toISOString()],
+      "tech_scorecard_first_responses"
     ),
     queryPg<StateHistoryRow>(
       `SELECT id, ticket_id, status_id, assigned_resource_id, started_at, ended_at, business_minutes
@@ -779,20 +810,23 @@ export async function fetchTechnicianScorecardFromPg(days: number = 30) {
        WHERE assigned_resource_id IS NOT NULL
          AND status_id = 8
          AND (ended_at IS NULL OR ended_at >= $1::timestamptz)`,
-      [cutoff.toISOString()]
+      [cutoff.toISOString()],
+      "tech_scorecard_in_progress_intervals"
     ),
     queryPg<SnapshotRow>(
       `SELECT snapshot_date, ticket_id, assigned_resource_id, status_id, is_stale, flags
        FROM daily_ticket_snapshots
        WHERE snapshot_date >= $1::date AND assigned_resource_id IS NOT NULL`,
-      [cutoffDateStr]
+      [cutoffDateStr],
+      "tech_scorecard_snapshots"
     ),
     queryPg<TicketRow>(
       `SELECT id, ticket_number, title, company_id, queue_id, status_id, assigned_resource_id,
               create_date, completed_date, reopened_count, first_response_resource_id, first_response_biz_minutes
        FROM tickets
        WHERE NOT (status_id = ANY($1::int[])) AND assigned_resource_id IS NOT NULL`,
-      [doneIds]
+      [doneIds],
+      "tech_scorecard_open_tickets"
     ),
     fetchHolidays(),
   ]);
@@ -949,7 +983,8 @@ export async function persistDailySnapshotsToPg(snapshotDate?: string): Promise<
               create_date, completed_date, reopened_count, first_response_resource_id, first_response_biz_minutes
        FROM tickets
        WHERE NOT (status_id = ANY($1::int[]))`,
-      [doneIds]
+      [doneIds],
+      "snapshots_open_tickets"
     ),
     fetchHolidays(),
   ]);
@@ -987,7 +1022,7 @@ export async function persistDailySnapshotsToPg(snapshotDate?: string): Promise<
         ]
       );
     }
-  });
+  }, "persist_daily_snapshots");
 
   return {
     snapshot_date: dateStr,
@@ -1053,5 +1088,5 @@ export async function persistTicketTransitionToPg(params: {
       status_id: params.statusId,
       assigned_resource_id: params.assignedResourceId,
     };
-  });
+  }, "persist_ticket_transition");
 }

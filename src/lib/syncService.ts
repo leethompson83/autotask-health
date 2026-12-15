@@ -1,7 +1,14 @@
 import { PoolClient } from "pg";
 import { AutotaskClient, getAutotaskConfigFromEnv } from "./autotaskClient";
 import { businessMinutesBetween } from "./businessHours";
-import { ensureSchema, isPostgresConfigured, queryPg, withTransaction } from "./db";
+import {
+  ensureSchema,
+  ensureSchemaOnce,
+  isDevPostgresInCooldown,
+  isPostgresConfigured,
+  queryPg,
+  withTransaction,
+} from "./db";
 import { persistDailySnapshotsToPg } from "./pgRepository";
 import {
   DONE_STATUS_IDS,
@@ -128,8 +135,9 @@ async function fetchSyncStateRow(): Promise<{
   last_status: string | null;
   last_summary: Record<string, unknown> | null;
 } | null> {
-  if (!isPostgresConfigured()) return null;
+  if (!isPostgresConfigured() || isDevPostgresInCooldown()) return null;
   try {
+    await ensureSchemaOnce();
     const res = await queryPg<{
       last_synced_at: Date | string | null;
       last_reference_refresh_at: Date | string | null;
@@ -137,9 +145,10 @@ async function fetchSyncStateRow(): Promise<{
       last_summary: Record<string, unknown> | null;
     }>(
       `SELECT last_synced_at, last_reference_refresh_at, last_status, last_summary
-       FROM sync_state
+       FROM app_sync_state
        WHERE sync_key = $1`,
-      [SYNC_KEY]
+      [SYNC_KEY],
+      "sync_state_read"
     );
     if (res.rows.length === 0) return null;
     const row = res.rows[0];
@@ -203,8 +212,8 @@ async function syncPicklists(autotask: AutotaskClient): Promise<{
   let count = 0;
   await withTransaction(async (client) => {
     for (const row of rowsToWrite) {
-      const existing = await client.query<{ id: string | number }>(
-        `SELECT id FROM autotask_picklists
+      const existing = await client.query<{ found: number }>(
+        `SELECT 1 AS found FROM autotask_picklists
          WHERE entity_name = $1 AND field_name = $2 AND value_id = $3::bigint
          LIMIT 1`,
         ["Tickets", row.fieldName, row.valueId]
@@ -215,8 +224,8 @@ async function syncPicklists(autotask: AutotaskClient): Promise<{
            SET label = $1,
                is_active = $2::boolean,
                status_bucket = COALESCE($3, status_bucket)
-           WHERE id = $4::bigint`,
-          [row.label, row.isActive, row.statusBucket, Number(existing.rows[0].id)]
+           WHERE entity_name = $4 AND field_name = $5 AND value_id = $6::bigint`,
+          [row.label, row.isActive, row.statusBucket, "Tickets", row.fieldName, row.valueId]
         );
       } else {
         await client.query(
@@ -227,7 +236,7 @@ async function syncPicklists(autotask: AutotaskClient): Promise<{
       }
       count++;
     }
-  });
+  }, "sync_picklists");
 
   return { count, excludedQueueIds };
 }
@@ -263,7 +272,7 @@ async function syncResources(autotask: AutotaskClient): Promise<number> {
       );
       count++;
     }
-  });
+  }, "sync_resources");
   return count;
 }
 
@@ -295,7 +304,7 @@ async function syncCompanies(autotask: AutotaskClient): Promise<number> {
         );
         count++;
       }
-    });
+    }, "sync_companies");
   }
   return count;
 }
@@ -455,7 +464,7 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
         picklistsOk = true;
       } catch (refErr) {
         console.warn(
-          `[sync] Picklists refresh skipped: ${refErr instanceof Error ? refErr.message.slice(0, 120) : "unknown"}`
+          `[sync] Picklists refresh skipped: ${refErr instanceof Error ? refErr.message.slice(0, 260) : "unknown"}`
         );
       }
 
@@ -465,7 +474,7 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
         resourcesOk = true;
       } catch (refErr) {
         console.warn(
-          `[sync] Resources refresh skipped: ${refErr instanceof Error ? refErr.message.slice(0, 120) : "unknown"}`
+          `[sync] Resources refresh skipped: ${refErr instanceof Error ? refErr.message.slice(0, 260) : "unknown"}`
         );
       }
 
@@ -475,7 +484,7 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
         companiesOk = true;
       } catch (refErr) {
         console.warn(
-          `[sync] Companies refresh skipped: ${refErr instanceof Error ? refErr.message.slice(0, 120) : "unknown"}`
+          `[sync] Companies refresh skipped: ${refErr instanceof Error ? refErr.message.slice(0, 260) : "unknown"}`
         );
       }
 
@@ -487,7 +496,9 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
         const qRes = await queryPg<{ value_id: string | number; label: string }>(
           `SELECT value_id, label
            FROM autotask_picklists
-           WHERE entity_name = 'Tickets' AND field_name = 'queueID'`
+           WHERE entity_name = 'Tickets' AND field_name = 'queueID'`,
+          [],
+          "sync_excluded_queues"
         );
         for (const q of qRes.rows) {
           if (excludedCfg.names.has(q.label.trim().toLowerCase())) {
@@ -537,7 +548,8 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
     // closures, or edits made during downtime / outside the incremental cursor)
     const localOpenRes = await queryPg<{ id: string | number }>(
       `SELECT id FROM tickets WHERE NOT (status_id = ANY($1::int[]))`,
-      [[...DONE_STATUS_IDS]]
+      [[...DONE_STATUS_IDS]],
+      "sync_local_open_tickets"
     );
     const missingOpenIds = localOpenRes.rows
       .map((r) => Number(r.id))
@@ -669,7 +681,7 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
           counts.state_transitions++;
         }
       }
-    });
+    }, "sync_tickets_upsert");
 
     // 4. Fetch & Upsert TicketNotes, TimeEntries, and ServiceCallTickets for synced tickets in chunks of 50
     currentStage = "ticket_children";
@@ -765,7 +777,7 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
           );
           counts.service_call_tickets++;
         }
-      });
+      }, "sync_ticket_children");
     }
 
     // 5. Fetch & Upsert ServiceCalls referenced by synced tickets
@@ -800,7 +812,7 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
           );
           counts.service_calls++;
         }
-      });
+      }, "sync_service_calls");
     }
 
     // 6. Compute First Response business minutes for synced tickets missing it
@@ -812,7 +824,7 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
         syncedTicketIds,
         holidays
       );
-    });
+    }, "sync_first_responses");
 
     // 7. Optional nightly closeout snapshot persistence
     if (options.runSnapshots) {
@@ -834,12 +846,12 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
 
     // Store startedAt as last_synced_at cursor so edits occurring mid-sync are never skipped
     await queryPg(
-      `INSERT INTO sync_state (sync_key, last_synced_at, last_reference_refresh_at, last_status, last_summary, updated_at)
+      `INSERT INTO app_sync_state (sync_key, last_synced_at, last_reference_refresh_at, last_status, last_summary, updated_at)
        VALUES ($1, $2::timestamptz, $3::timestamptz, $4, $5::jsonb, NOW())
        ON CONFLICT (sync_key)
        DO UPDATE SET
          last_synced_at = EXCLUDED.last_synced_at,
-         last_reference_refresh_at = COALESCE(EXCLUDED.last_reference_refresh_at, sync_state.last_reference_refresh_at),
+         last_reference_refresh_at = COALESCE(EXCLUDED.last_reference_refresh_at, app_sync_state.last_reference_refresh_at),
          last_status = EXCLUDED.last_status,
          last_summary = EXCLUDED.last_summary,
          updated_at = NOW()`,
@@ -849,7 +861,8 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
         referenceRefreshSucceeded ? finishedAt.toISOString() : null,
         "ok",
         JSON.stringify(result),
-      ]
+      ],
+      "sync_state_upsert_ok"
     );
 
     return result;
@@ -857,7 +870,7 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
     const rawMsg = err instanceof Error ? err.message : "Unexpected sync error";
     const causeCode = (err as { cause?: { code?: string }; code?: string })?.cause?.code ??
       (err as { code?: string })?.code;
-    const safeError = causeCode ? `${rawMsg} (code=${causeCode})` : rawMsg.slice(0, 200);
+    const safeError = causeCode ? `${rawMsg.slice(0, 280)} (code=${causeCode})` : rawMsg.slice(0, 320);
     const errorSummary = {
       status: "error",
       stage: currentStage,
@@ -866,14 +879,15 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
     };
     try {
       await queryPg(
-        `INSERT INTO sync_state (sync_key, last_status, last_summary, updated_at)
+        `INSERT INTO app_sync_state (sync_key, last_status, last_summary, updated_at)
          VALUES ($1, $2, $3::jsonb, NOW())
          ON CONFLICT (sync_key)
          DO UPDATE SET
            last_status = EXCLUDED.last_status,
            last_summary = EXCLUDED.last_summary,
            updated_at = NOW()`,
-        [SYNC_KEY, "error", JSON.stringify(errorSummary)]
+        [SYNC_KEY, "error", JSON.stringify(errorSummary)],
+        "sync_state_upsert_error"
       );
     } catch {
       // ignore state update failure

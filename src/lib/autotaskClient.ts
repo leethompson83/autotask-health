@@ -38,9 +38,25 @@ export interface AutotaskFieldInfo {
 }
 
 const ZONE_DISCOVERY_URL =
-  "https://webservices.autotask.net/atservicesrest/v1.0/zoneInformation";
+  "https://webservices.autotask.net/ATServicesRest/V1.0/zoneInformation";
 const MAX_PAGES = 200;
 const MAX_RETRIES = 4;
+
+class AutotaskHttpError extends Error {
+  readonly status: number;
+  readonly method: string;
+  readonly endpoint: string;
+
+  constructor(status: number, method: string, endpoint: string, detail?: string) {
+    super(
+      `Autotask API ${method} ${endpoint} failed with HTTP ${status}${detail ? `: ${detail}` : ""}`
+    );
+    this.name = "AutotaskHttpError";
+    this.status = status;
+    this.method = method;
+    this.endpoint = endpoint;
+  }
+}
 
 /**
  * Validates that an Autotask REST endpoint URL uses HTTPS and targets an *.autotask.net host
@@ -70,17 +86,18 @@ export function validateAutotaskUrl(rawUrl: string): URL {
   return parsed;
 }
 
+/**
+ * Normalizes any Autotask zone or base URL (whether root host, /atservicesrest,
+ * /atservicesrest/v1.0, or trailing slashes) to `<origin>/ATServicesRest/V1.0`
+ * without doubling path segments.
+ */
 export function normalizeAutotaskBaseUrl(rawUrl: string): string {
   const validated = validateAutotaskUrl(rawUrl.trim());
-  let normalized = validated.toString().replace(/\/+$/, "");
-  if (!/\/v1\.0$/i.test(normalized)) {
-    if (/\/atservicesrest$/i.test(normalized)) {
-      normalized = `${normalized}/V1.0`;
-    } else {
-      normalized = `${normalized}/ATServicesRest/V1.0`;
-    }
-  }
-  return normalized;
+  const cleanedPath = validated.pathname
+    .replace(/\/+$/, "")
+    .replace(/(?:\/atservicesrest|\/v1\.0)+$/i, "");
+
+  return `${validated.origin}${cleanedPath}/ATServicesRest/V1.0`;
 }
 
 export function getAutotaskConfigFromEnv(): AutotaskConfig | null {
@@ -105,6 +122,12 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function sanitizeUrlForLog(parsed: URL): string {
+  const safeQueryKeys = [...parsed.searchParams.keys()];
+  const queryHint = safeQueryKeys.length > 0 ? `?keys=${safeQueryKeys.join(",")}` : "";
+  return `${parsed.origin}${parsed.pathname}${queryHint}`;
+}
+
 export class AutotaskClient {
   private readonly integrationCode: string;
   private readonly username: string;
@@ -118,18 +141,23 @@ export class AutotaskClient {
     this.resolvedBaseUrl = config.baseUrl ? normalizeAutotaskBaseUrl(config.baseUrl) : null;
   }
 
-  private authHeaders(): Record<string, string> {
-    return {
+  private authHeaders(includeJsonContentType = true): Record<string, string> {
+    const headers: Record<string, string> = {
       ApiIntegrationCode: this.integrationCode,
       UserName: this.username,
       Secret: this.secret,
-      "Content-Type": "application/json",
       Accept: "application/json",
     };
+    if (includeJsonContentType) {
+      headers["Content-Type"] = "application/json";
+    }
+    return headers;
   }
 
   private async fetchWithRetry(url: string, init: RequestInit): Promise<Response> {
-    validateAutotaskUrl(url);
+    const parsedUrl = validateAutotaskUrl(url);
+    const method = (init.method ?? "GET").toUpperCase();
+    const safeUrl = sanitizeUrlForLog(parsedUrl);
 
     let lastStatus = 0;
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
@@ -146,34 +174,50 @@ export class AutotaskClient {
         if (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) {
           if (attempt < MAX_RETRIES) {
             const retryAfter = Number(res.headers.get("retry-after"));
-            const backoffMs = Number.isFinite(retryAfter) && retryAfter > 0
-              ? Math.min(retryAfter * 1000, 30_000)
-              : Math.min(1000 * Math.pow(2, attempt) + Math.floor(Math.random() * 400), 20_000);
+            const backoffMs =
+              Number.isFinite(retryAfter) && retryAfter > 0
+                ? Math.min(retryAfter * 1000, 30_000)
+                : Math.min(1000 * Math.pow(2, attempt) + Math.floor(Math.random() * 400), 20_000);
             await sleep(backoffMs);
             continue;
           }
         }
 
-        let apiErrorDetail = "";
+        let bodySnippet = "";
         try {
-          const errText = await res.text();
+          const errText = (await res.text()).replace(/\s+/g, " ").trim();
           if (errText) {
-            const parsed = JSON.parse(errText) as { errors?: unknown };
-            if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
-              apiErrorDetail = `: ${parsed.errors
-                .map((e) => String(e))
-                .join("; ")
-                .slice(0, 180)}`;
+            try {
+              const parsed = JSON.parse(errText) as { errors?: unknown; message?: unknown };
+              if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
+                bodySnippet = parsed.errors.map((e) => String(e)).join("; ").slice(0, 220);
+              } else if (typeof parsed?.message === "string" && parsed.message) {
+                bodySnippet = parsed.message.slice(0, 220);
+              } else {
+                bodySnippet = errText.slice(0, 220);
+              }
+            } catch {
+              bodySnippet = errText.slice(0, 220);
             }
           }
         } catch {
-          // ignore unparseable error body
+          // ignore body read errors
         }
 
-        throw new Error(`Autotask API request failed with HTTP ${res.status}${apiErrorDetail}`);
+        console.warn(
+          `[autotask] ${method} ${safeUrl} failed with HTTP ${res.status}${
+            bodySnippet ? ` | body=${bodySnippet}` : ""
+          }`
+        );
+
+        throw new AutotaskHttpError(res.status, method, parsedUrl.pathname, bodySnippet || undefined);
       } catch (err) {
-        if (attempt < MAX_RETRIES && !(err instanceof Error && err.message.includes("HTTP 4"))) {
-          const backoffMs = Math.min(1000 * Math.pow(2, attempt) + Math.floor(Math.random() * 400), 15_000);
+        const isClientHttpError = err instanceof AutotaskHttpError && err.status >= 400 && err.status < 500;
+        if (attempt < MAX_RETRIES && !isClientHttpError) {
+          const backoffMs = Math.min(
+            1000 * Math.pow(2, attempt) + Math.floor(Math.random() * 400),
+            15_000
+          );
           await sleep(backoffMs);
           continue;
         }
@@ -183,7 +227,7 @@ export class AutotaskClient {
       }
     }
 
-    throw new Error(`Autotask API request exhausted retries (last HTTP ${lastStatus})`);
+    throw new AutotaskHttpError(lastStatus, method, parsedUrl.pathname, "exhausted retries");
   }
 
   async resolveBaseUrl(): Promise<string> {
@@ -205,6 +249,14 @@ export class AutotaskClient {
     return this.resolvedBaseUrl;
   }
 
+  private resolveNextPageUrl(rawNextUrl: string, baseUrl: string): URL {
+    const candidate = rawNextUrl.trim();
+    const resolved = candidate.startsWith("/")
+      ? new URL(candidate, baseUrl).toString()
+      : candidate;
+    return validateAutotaskUrl(resolved);
+  }
+
   async queryAll<T = Record<string, unknown>>(
     entity: string,
     filter: AutotaskQueryFilter[],
@@ -221,14 +273,15 @@ export class AutotaskClient {
     if (options?.maxRecords) {
       payload.MaxRecords = options.maxRecords;
     }
+    const serializedPayload = JSON.stringify(payload);
 
     const items: T[] = [];
     let pageCount = 0;
 
     let res = await this.fetchWithRetry(queryUrl, {
       method: "POST",
-      headers: this.authHeaders(),
-      body: JSON.stringify(payload),
+      headers: this.authHeaders(true),
+      body: serializedPayload,
     });
 
     while (pageCount < MAX_PAGES) {
@@ -238,16 +291,37 @@ export class AutotaskClient {
         items.push(...data.items);
       }
 
-      const nextUrl = data.pageDetails?.nextPageUrl;
-      if (!nextUrl || typeof nextUrl !== "string") {
+      const rawNextUrl = data.pageDetails?.nextPageUrl;
+      if (!rawNextUrl || typeof rawNextUrl !== "string") {
         break;
       }
 
-      validateAutotaskUrl(nextUrl);
-      res = await this.fetchWithRetry(nextUrl, {
-        method: "GET",
-        headers: this.authHeaders(),
-      });
+      const nextUrlObj = this.resolveNextPageUrl(rawNextUrl, baseUrl);
+      const nextUrlStr = nextUrlObj.toString();
+
+      // Autotask POST /query pagination returns .../query/next?paging=... which requires POST
+      // with the original JSON filter payload; GET-style nextPageUrls include `search=` in query params.
+      const preferGet = nextUrlObj.searchParams.has("search");
+
+      try {
+        res = await this.fetchWithRetry(
+          nextUrlStr,
+          preferGet
+            ? { method: "GET", headers: this.authHeaders(false) }
+            : { method: "POST", headers: this.authHeaders(true), body: serializedPayload }
+        );
+      } catch (err) {
+        if (err instanceof AutotaskHttpError && err.status === 405) {
+          res = await this.fetchWithRetry(
+            nextUrlStr,
+            preferGet
+              ? { method: "POST", headers: this.authHeaders(true), body: serializedPayload }
+              : { method: "GET", headers: this.authHeaders(false) }
+          );
+        } else {
+          throw err;
+        }
+      }
     }
 
     return items;
@@ -260,7 +334,7 @@ export class AutotaskClient {
 
     const res = await this.fetchWithRetry(url, {
       method: "GET",
-      headers: this.authHeaders(),
+      headers: this.authHeaders(false),
     });
     const data = (await res.json()) as { fields?: AutotaskFieldInfo[] };
     return Array.isArray(data.fields) ? data.fields : [];

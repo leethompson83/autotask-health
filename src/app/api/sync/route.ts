@@ -141,7 +141,7 @@ export async function POST(request: Request) {
 
     const stageMatch = message.match(/^\[stage=([a-z_]+)\]/);
     const stage = stageMatch ? stageMatch[1] : "unknown";
-    console.warn(`[api/sync] Autotask sync failed (${message.slice(0, 180)})`);
+    console.warn(`[api/sync] Autotask sync failed (${message.slice(0, 320)})`);
     return NextResponse.json(
       { error: "Autotask sync failed", stage },
       { status: 502 }
