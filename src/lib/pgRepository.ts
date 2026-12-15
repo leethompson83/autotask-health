@@ -1078,7 +1078,8 @@ export async function persistTicketTransitionToPg(params: {
       `UPDATE tickets
        SET status_id = $1::int,
            assigned_resource_id = $2::bigint,
-           completed_date = CASE WHEN $3::boolean THEN COALESCE(completed_date, $4::timestamptz) ELSE NULL END
+           completed_date = CASE WHEN $3::boolean THEN COALESCE(completed_date, $4::timestamptz) ELSE NULL END,
+           updated_locally_at = NOW()
        WHERE id = $5::bigint`,
       [params.statusId, params.assignedResourceId, isDone, now.toISOString(), params.ticketId]
     );

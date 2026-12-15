@@ -255,7 +255,8 @@ const BASE_TABLES_DDL = `
     completed_date TIMESTAMPTZ,
     reopened_count INTEGER NOT NULL DEFAULT 0,
     first_response_resource_id BIGINT,
-    first_response_biz_minutes INTEGER
+    first_response_biz_minutes INTEGER,
+    updated_locally_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
 
   CREATE TABLE IF NOT EXISTS ticket_notes (
@@ -363,7 +364,8 @@ const COLUMN_MIGRATIONS_DDL = `
     ADD COLUMN IF NOT EXISTS completed_date TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS reopened_count INTEGER NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS first_response_resource_id BIGINT,
-    ADD COLUMN IF NOT EXISTS first_response_biz_minutes INTEGER;
+    ADD COLUMN IF NOT EXISTS first_response_biz_minutes INTEGER,
+    ADD COLUMN IF NOT EXISTS updated_locally_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
   ALTER TABLE ticket_notes
     ADD COLUMN IF NOT EXISTS ticket_id BIGINT,
@@ -423,9 +425,59 @@ const COLUMN_MIGRATIONS_DDL = `
     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 `;
 
+const CONSTRAINT_SAFETY_DDL = `
+  ALTER TABLE tickets
+    ALTER COLUMN updated_locally_at SET DEFAULT NOW();
+
+  UPDATE tickets
+  SET updated_locally_at = NOW()
+  WHERE updated_locally_at IS NULL;
+
+  DO $$
+  DECLARE
+    col RECORD;
+  BEGIN
+    FOR col IN
+      SELECT table_schema, table_name, column_name
+      FROM information_schema.columns
+      WHERE table_schema = current_schema()
+        AND table_name IN (
+          'tickets',
+          'companies',
+          'resources',
+          'autotask_picklists',
+          'ticket_notes',
+          'time_entries',
+          'service_calls',
+          'service_call_tickets',
+          'ticket_state_history',
+          'daily_ticket_snapshots'
+        )
+        AND column_name IN (
+          'updated_locally_at',
+          'created_locally_at',
+          'synced_at',
+          'updated_at',
+          'created_at'
+        )
+        AND is_nullable = 'NO'
+        AND column_default IS NULL
+        AND data_type IN ('timestamp without time zone', 'timestamp with time zone')
+    LOOP
+      EXECUTE format(
+        'ALTER TABLE %I.%I ALTER COLUMN %I SET DEFAULT NOW()',
+        col.table_schema,
+        col.table_name,
+        col.column_name
+      );
+    END LOOP;
+  END $$;
+`;
+
 export async function ensureSchema(): Promise<void> {
   await queryPg(BASE_TABLES_DDL, [], "ensure_schema_tables");
   await queryPg(COLUMN_MIGRATIONS_DDL, [], "ensure_schema_columns");
+  await queryPg(CONSTRAINT_SAFETY_DDL, [], "ensure_schema_defaults");
   globalThis.__autotaskSchemaEnsured = true;
 }
 

@@ -616,9 +616,9 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
         await client.query(
           `INSERT INTO tickets
             (id, ticket_number, title, company_id, queue_id, status_id, assigned_resource_id,
-             create_date, completed_date, reopened_count)
+             create_date, completed_date, reopened_count, updated_locally_at)
            VALUES ($1::bigint, $2, $3, $4::bigint, $5::bigint, $6::int, $7::bigint,
-                   $8::timestamptz, $9::timestamptz, $10::int)
+                   $8::timestamptz, $9::timestamptz, $10::int, NOW())
            ON CONFLICT (id)
            DO UPDATE SET
              ticket_number = EXCLUDED.ticket_number,
@@ -628,7 +628,8 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
              status_id = EXCLUDED.status_id,
              assigned_resource_id = EXCLUDED.assigned_resource_id,
              completed_date = EXCLUDED.completed_date,
-             reopened_count = GREATEST(tickets.reopened_count, EXCLUDED.reopened_count)`,
+             reopened_count = GREATEST(tickets.reopened_count, EXCLUDED.reopened_count),
+             updated_locally_at = NOW()`,
           [
             id,
             ticketNumber,
