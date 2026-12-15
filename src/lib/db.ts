@@ -279,6 +279,7 @@ const BASE_TABLES_DDL = `
     start_date_time TIMESTAMPTZ,
     end_date_time TIMESTAMPTZ,
     hours_worked DOUBLE PRECISION NOT NULL DEFAULT 0,
+    is_non_billable BOOLEAN NOT NULL DEFAULT FALSE,
     summary_notes TEXT
   );
 
@@ -384,6 +385,7 @@ const COLUMN_MIGRATIONS_DDL = `
     ADD COLUMN IF NOT EXISTS start_date_time TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS end_date_time TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS hours_worked DOUBLE PRECISION NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS is_non_billable BOOLEAN NOT NULL DEFAULT FALSE,
     ADD COLUMN IF NOT EXISTS summary_notes TEXT;
 
   ALTER TABLE service_calls
@@ -433,15 +435,45 @@ const CONSTRAINT_SAFETY_DDL = `
   SET updated_locally_at = NOW()
   WHERE updated_locally_at IS NULL;
 
+  ALTER TABLE time_entries
+    ALTER COLUMN is_non_billable SET DEFAULT FALSE;
+
+  UPDATE time_entries
+  SET is_non_billable = FALSE
+  WHERE is_non_billable IS NULL;
+
   DO $$
   DECLARE
     col RECORD;
+    default_expr TEXT;
+    has_sct_id BOOLEAN;
+    max_sct_id BIGINT;
   BEGIN
-    FOR col IN
-      SELECT table_schema, table_name, column_name
+    -- If legacy service_call_tickets has an id column without a default/sequence, attach one safely
+    SELECT EXISTS (
+      SELECT 1
       FROM information_schema.columns
       WHERE table_schema = current_schema()
-        AND table_name IN (
+        AND table_name = 'service_call_tickets'
+        AND column_name = 'id'
+        AND is_nullable = 'NO'
+        AND column_default IS NULL
+        AND data_type IN ('smallint', 'integer', 'bigint')
+    ) INTO has_sct_id;
+
+    IF has_sct_id THEN
+      CREATE SEQUENCE IF NOT EXISTS service_call_tickets_id_seq;
+      EXECUTE 'SELECT COALESCE(MAX(id), 0) FROM service_call_tickets' INTO max_sct_id;
+      PERFORM setval('service_call_tickets_id_seq', max_sct_id + 1, false);
+      EXECUTE 'ALTER TABLE service_call_tickets ALTER COLUMN id SET DEFAULT nextval(''service_call_tickets_id_seq'')';
+    END IF;
+
+    -- Ensure any legacy non-PK, non-FK NOT NULL column lacking a DB default gets a safe type default
+    FOR col IN
+      SELECT c.table_schema, c.table_name, c.column_name, c.data_type
+      FROM information_schema.columns c
+      WHERE c.table_schema = current_schema()
+        AND c.table_name IN (
           'tickets',
           'companies',
           'resources',
@@ -453,23 +485,41 @@ const CONSTRAINT_SAFETY_DDL = `
           'ticket_state_history',
           'daily_ticket_snapshots'
         )
-        AND column_name IN (
-          'updated_locally_at',
-          'created_locally_at',
-          'synced_at',
-          'updated_at',
-          'created_at'
+        AND c.is_nullable = 'NO'
+        AND c.column_default IS NULL
+        AND c.is_identity = 'NO'
+        AND NOT EXISTS (
+          SELECT 1
+          FROM information_schema.table_constraints tc
+          JOIN information_schema.key_column_usage kcu
+            ON tc.constraint_name = kcu.constraint_name
+           AND tc.table_schema = kcu.table_schema
+          WHERE tc.table_schema = c.table_schema
+            AND tc.table_name = c.table_name
+            AND kcu.column_name = c.column_name
+            AND tc.constraint_type IN ('PRIMARY KEY', 'FOREIGN KEY')
         )
-        AND is_nullable = 'NO'
-        AND column_default IS NULL
-        AND data_type IN ('timestamp without time zone', 'timestamp with time zone')
     LOOP
-      EXECUTE format(
-        'ALTER TABLE %I.%I ALTER COLUMN %I SET DEFAULT NOW()',
-        col.table_schema,
-        col.table_name,
-        col.column_name
-      );
+      default_expr := CASE
+        WHEN col.data_type = 'boolean' THEN 'FALSE'
+        WHEN col.data_type IN ('timestamp without time zone', 'timestamp with time zone') THEN 'NOW()'
+        WHEN col.data_type = 'date' THEN 'CURRENT_DATE'
+        WHEN col.data_type IN ('smallint', 'integer', 'bigint', 'numeric', 'real', 'double precision') THEN '0'
+        WHEN col.data_type IN ('text', 'character varying', 'character') THEN ''''''
+        WHEN col.data_type = 'json' THEN '''{}''::json'
+        WHEN col.data_type = 'jsonb' THEN '''{}''::jsonb'
+        ELSE NULL
+      END;
+
+      IF default_expr IS NOT NULL THEN
+        EXECUTE format(
+          'ALTER TABLE %I.%I ALTER COLUMN %I SET DEFAULT %s',
+          col.table_schema,
+          col.table_name,
+          col.column_name,
+          default_expr
+        );
+      END IF;
     END LOOP;
   END $$;
 `;

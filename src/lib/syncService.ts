@@ -121,6 +121,27 @@ function toIsoOrNull(val: unknown): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
+function toOptBool(val: unknown): boolean | null {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "number") return val !== 0;
+  if (typeof val === "string") {
+    const lower = val.trim().toLowerCase();
+    if (lower === "true" || lower === "1") return true;
+    if (lower === "false" || lower === "0") return false;
+  }
+  return null;
+}
+
+function parseIsNonBillable(te: Record<string, unknown>): boolean {
+  const isNonBillable = toOptBool(te.isNonBillable);
+  if (isNonBillable !== null) return isNonBillable;
+  const nonBillable = toOptBool(te.nonBillable);
+  if (nonBillable !== null) return nonBillable;
+  const billable = toOptBool(te.billable);
+  if (billable !== null) return !billable;
+  return false;
+}
+
 function chunkArray<T>(arr: T[], size: number): T[][] {
   const chunks: T[][] = [];
   for (let i = 0; i < arr.length; i += size) {
@@ -712,8 +733,8 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
           const creatorResourceId = toInt(n.creatorResourceID);
           const noteTypeId = toInt(n.noteType);
           const publishId = toInt(n.publish);
-          const title = typeof n.title === "string" ? n.title : null;
-          const description = typeof n.description === "string" ? n.description : null;
+          const title = typeof n.title === "string" ? n.title : "";
+          const description = typeof n.description === "string" ? n.description : "";
           const automated = isAutomatedNote(creatorResourceId, noteTypeId, title);
 
           await client.query(
@@ -743,12 +764,13 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
           const startDt = toIsoOrNull(te.startDateTime);
           const endDt = toIsoOrNull(te.endDateTime);
           const hoursWorked = toFloat(te.hoursWorked);
-          const summaryNotes = typeof te.summaryNotes === "string" ? te.summaryNotes : null;
+          const isNonBillable = parseIsNonBillable(te);
+          const summaryNotes = typeof te.summaryNotes === "string" ? te.summaryNotes : "";
 
           await client.query(
             `INSERT INTO time_entries
-              (id, ticket_id, resource_id, date_worked, start_date_time, end_date_time, hours_worked, summary_notes)
-             VALUES ($1::bigint, $2::bigint, $3::bigint, $4::timestamptz, $5::timestamptz, $6::timestamptz, $7::double precision, $8)
+              (id, ticket_id, resource_id, date_worked, start_date_time, end_date_time, hours_worked, is_non_billable, summary_notes)
+             VALUES ($1::bigint, $2::bigint, $3::bigint, $4::timestamptz, $5::timestamptz, $6::timestamptz, $7::double precision, $8::boolean, $9)
              ON CONFLICT (id)
              DO UPDATE SET
                resource_id = EXCLUDED.resource_id,
@@ -756,8 +778,9 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
                start_date_time = EXCLUDED.start_date_time,
                end_date_time = EXCLUDED.end_date_time,
                hours_worked = EXCLUDED.hours_worked,
+               is_non_billable = EXCLUDED.is_non_billable,
                summary_notes = EXCLUDED.summary_notes`,
-            [id, ticketId, resourceId, dateWorked, startDt, endDt, hoursWorked, summaryNotes]
+            [id, ticketId, resourceId, dateWorked, startDt, endDt, hoursWorked, isNonBillable, summaryNotes]
           );
           counts.time_entries++;
         }
@@ -797,7 +820,7 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
 
           const statusId = toInt(sc.status) ?? 1;
           const isCanceled = SC_CANCELED_STATUS_IDS.has(statusId);
-          const description = typeof sc.description === "string" ? sc.description : null;
+          const description = typeof sc.description === "string" ? sc.description : "";
 
           await client.query(
             `INSERT INTO service_calls (id, status_id, is_canceled, start_date_time, end_date_time, description)
