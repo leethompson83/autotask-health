@@ -627,7 +627,6 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
 
         const prior = priorRes.rows[0] ?? null;
         const priorStatus = prior ? prior.status_id : null;
-        const priorResource = prior ? toInt(prior.assigned_resource_id) : null;
         let reopenedCount = prior?.reopened_count ?? 0;
 
         if (priorStatus !== null && DONE_STATUS_IDS.has(priorStatus) && REOPEN_STATUS_IDS.has(statusId)) {
@@ -666,21 +665,54 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
         );
         counts.tickets++;
 
-        const stateChanged =
-          prior === null || priorStatus !== statusId || priorResource !== assignedResourceId;
+        const latestHistRes = await client.query<{
+          id: string | number;
+          status_id: number;
+          assigned_resource_id: string | number | null;
+          started_at: Date | string;
+          ended_at: Date | string | null;
+        }>(
+          `SELECT id, status_id, assigned_resource_id, started_at, ended_at
+           FROM ticket_state_history
+           WHERE ticket_id = $1::bigint
+           ORDER BY started_at DESC, id DESC
+           LIMIT 1`,
+          [id]
+        );
 
-        if (stateChanged) {
+        const latestHist = latestHistRes.rows[0] ?? null;
+        const latestHistMatches =
+          latestHist !== null &&
+          latestHist.status_id === statusId &&
+          toInt(latestHist.assigned_resource_id) === assignedResourceId;
+
+        if (latestHistMatches) {
+          // State already matches the latest recorded history entry; avoid inserting a duplicate.
+          // If the ticket is now in a DONE status and that entry is still open, close it in place.
+          if (DONE_STATUS_IDS.has(statusId) && latestHist.ended_at === null) {
+            const closeIso = completedDateIso ?? startedAt.toISOString();
+            const elapsedMins = businessMinutesBetween(
+              new Date(latestHist.started_at),
+              new Date(closeIso),
+              holidays
+            );
+            await client.query(
+              `UPDATE ticket_state_history
+               SET ended_at = $1::timestamptz, business_minutes = $2::int
+               WHERE id = $3::bigint`,
+              [closeIso, elapsedMins, Number(latestHist.id)]
+            );
+          }
+        } else {
           const openHistRes = await client.query<{ id: string | number; started_at: Date | string }>(
             `SELECT id, started_at
              FROM ticket_state_history
              WHERE ticket_id = $1::bigint AND ended_at IS NULL
-             ORDER BY started_at DESC
-             LIMIT 1`,
+             ORDER BY started_at DESC, id DESC`,
             [id]
           );
 
-          if (openHistRes.rows.length > 0) {
-            const openRow = openHistRes.rows[0];
+          for (const openRow of openHistRes.rows) {
             const elapsedMins = businessMinutesBetween(new Date(openRow.started_at), startedAt, holidays);
             await client.query(
               `UPDATE ticket_state_history
@@ -690,7 +722,7 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
             );
           }
 
-          const newStartIso = prior === null ? createDateIso : startedAt.toISOString();
+          const newStartIso = latestHist === null && prior === null ? createDateIso : startedAt.toISOString();
           const endIso = DONE_STATUS_IDS.has(statusId) ? (completedDateIso ?? startedAt.toISOString()) : null;
           const bizMins = endIso ? businessMinutesBetween(new Date(newStartIso), new Date(endIso), holidays) : null;
 
@@ -705,10 +737,12 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
       }
     }, "sync_tickets_upsert");
 
-    // 4. Fetch & Upsert TicketNotes, TimeEntries, and ServiceCallTickets for synced tickets in chunks of 50
+    // 4. Fetch & Upsert TicketNotes and TimeEntries, and collect ServiceCallTickets links
+    //    (service_call_tickets are inserted AFTER parent service_calls are upserted so FK never fails)
     currentStage = "ticket_children";
     const ticketIdChunks = chunkArray(syncedTicketIds, 50);
     const serviceCallIds = new Set<number>();
+    const pendingServiceCallLinks = new Map<string, { serviceCallId: number; ticketId: number }>();
 
     for (const idChunk of ticketIdChunks) {
       const [notes, timeEntries, scLinks] = await Promise.all([
@@ -785,26 +819,18 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
           counts.time_entries++;
         }
 
-        for (const link of scLinks) {
-          const scId = toInt(link.serviceCallID);
-          const ticketId = toInt(link.ticketID);
-          if (scId === null || ticketId === null) continue;
-          serviceCallIds.add(scId);
-          await client.query(
-            `INSERT INTO service_call_tickets (service_call_id, ticket_id)
-             SELECT $1::bigint, $2::bigint
-             WHERE NOT EXISTS (
-               SELECT 1 FROM service_call_tickets
-               WHERE service_call_id = $1::bigint AND ticket_id = $2::bigint
-             )`,
-            [scId, ticketId]
-          );
-          counts.service_call_tickets++;
-        }
       }, "sync_ticket_children");
+
+      for (const link of scLinks) {
+        const scId = toInt(link.serviceCallID);
+        const ticketId = toInt(link.ticketID);
+        if (scId === null || ticketId === null) continue;
+        serviceCallIds.add(scId);
+        pendingServiceCallLinks.set(`${scId}:${ticketId}`, { serviceCallId: scId, ticketId });
+      }
     }
 
-    // 5. Fetch & Upsert ServiceCalls referenced by synced tickets
+    // 5. Fetch & Upsert ServiceCalls referenced by synced tickets BEFORE inserting service_call_tickets
     currentStage = "service_calls";
     for (const scChunk of chunkArray([...serviceCallIds], 50)) {
       const scItems = await autotask.queryAll<Record<string, unknown>>("ServiceCalls", [
@@ -837,6 +863,43 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
           counts.service_calls++;
         }
       }, "sync_service_calls");
+    }
+
+    // 5b. Upsert service_call_tickets only when both parent service_call_id and ticket_id exist
+    currentStage = "service_call_tickets";
+    let skippedScLinks = 0;
+    for (const linkChunk of chunkArray([...pendingServiceCallLinks.values()], 250)) {
+      await withTransaction(async (client) => {
+        for (const link of linkChunk) {
+          const insertRes = await client.query(
+            `INSERT INTO service_call_tickets (service_call_id, ticket_id)
+             SELECT $1::bigint, $2::bigint
+             WHERE EXISTS (SELECT 1 FROM service_calls sc WHERE sc.id = $1::bigint)
+               AND EXISTS (SELECT 1 FROM tickets t WHERE t.id = $2::bigint)
+               AND NOT EXISTS (
+                 SELECT 1 FROM service_call_tickets sct
+                 WHERE sct.service_call_id = $1::bigint AND sct.ticket_id = $2::bigint
+               )`,
+            [link.serviceCallId, link.ticketId]
+          );
+          if (insertRes.rowCount && insertRes.rowCount > 0) {
+            counts.service_call_tickets++;
+          } else {
+            const existsRes = await client.query<{ ok: boolean }>(
+              `SELECT EXISTS (SELECT 1 FROM service_calls sc WHERE sc.id = $1::bigint) AS ok`,
+              [link.serviceCallId]
+            );
+            if (!existsRes.rows[0]?.ok) {
+              skippedScLinks++;
+            }
+          }
+        }
+      }, "sync_service_call_tickets");
+    }
+    if (skippedScLinks > 0) {
+      console.warn(
+        `[sync] Skipped ${skippedScLinks} service_call_tickets link(s) whose parent service_call_id could not be resolved`
+      );
     }
 
     // 6. Compute First Response business minutes for synced tickets missing it

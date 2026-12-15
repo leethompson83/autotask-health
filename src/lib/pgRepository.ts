@@ -312,10 +312,27 @@ async function fetchTicketRelations(ticketIds: number[]) {
       "relations_service_calls"
     ),
     queryPg<{ ticket_id: string | number; started_at: Date | string }>(
-      `SELECT DISTINCT ON (ticket_id) ticket_id, started_at
-       FROM ticket_state_history
-       WHERE ticket_id = ANY($1::bigint[]) AND ended_at IS NULL
-       ORDER BY ticket_id, started_at DESC`,
+      `WITH ordered AS (
+         SELECT
+           id,
+           ticket_id,
+           status_id,
+           assigned_resource_id,
+           started_at,
+           LAG(status_id) OVER (PARTITION BY ticket_id ORDER BY started_at ASC, id ASC) AS prev_status_id,
+           LAG(assigned_resource_id) OVER (PARTITION BY ticket_id ORDER BY started_at ASC, id ASC) AS prev_resource_id
+         FROM ticket_state_history
+         WHERE ticket_id = ANY($1::bigint[])
+       ),
+       deduped AS (
+         SELECT id, ticket_id, started_at
+         FROM ordered
+         WHERE prev_status_id IS DISTINCT FROM status_id
+            OR prev_resource_id IS DISTINCT FROM assigned_resource_id
+       )
+       SELECT DISTINCT ON (ticket_id) ticket_id, started_at
+       FROM deduped
+       ORDER BY ticket_id, started_at DESC, id DESC`,
       [ticketIds],
       "relations_open_state_history"
     ),
@@ -530,7 +547,7 @@ export async function fetchTicketTimelineFromPg(ticketId: number) {
       `SELECT id, ticket_id, status_id, assigned_resource_id, started_at, ended_at, business_minutes
        FROM ticket_state_history
        WHERE ticket_id = $1
-       ORDER BY started_at ASC`,
+       ORDER BY started_at ASC, id ASC`,
       [ticket.id],
       "timeline_state_history"
     ),
@@ -560,9 +577,36 @@ export async function fetchTicketTimelineFromPg(ticketId: number) {
     },
   ];
 
+  // Collapse identical consecutive (status_id, assigned_resource_id) entries so repeated sync pulls
+  // never produce duplicate STATE_CHANGE rows in the timeline.
+  const dedupedHistory: {
+    status_id: number;
+    assigned_resource_id: number | null;
+    started_at: Date | string;
+    business_minutes: number | null;
+  }[] = [];
+
   for (const h of histRes.rows) {
     const rid = toOptNum(h.assigned_resource_id);
-    const ownerName = (rid !== null ? lookups.resources.get(rid) : undefined) ?? "Unassigned";
+    const prev = dedupedHistory[dedupedHistory.length - 1];
+    if (prev && prev.status_id === h.status_id && prev.assigned_resource_id === rid) {
+      if (h.business_minutes !== null) {
+        prev.business_minutes = (prev.business_minutes ?? 0) + h.business_minutes;
+      }
+      continue;
+    }
+    dedupedHistory.push({
+      status_id: h.status_id,
+      assigned_resource_id: rid,
+      started_at: h.started_at,
+      business_minutes: h.business_minutes,
+    });
+  }
+
+  for (const h of dedupedHistory) {
+    const ownerName =
+      (h.assigned_resource_id !== null ? lookups.resources.get(h.assigned_resource_id) : undefined) ??
+      "Unassigned";
     const statusName = lookups.statuses.get(h.status_id) ?? STATUS_RULES[h.status_id]?.name ?? String(h.status_id);
     events.push({
       timestamp: toIso(h.started_at),
@@ -1047,31 +1091,60 @@ export async function persistTicketTransitionToPg(params: {
     );
     if (existingRes.rows.length === 0) return null;
 
-    const openHistRes = await client.query<{ id: string | number; started_at: Date | string }>(
-      `SELECT id, started_at
+    const latestHistRes = await client.query<{
+      id: string | number;
+      status_id: number;
+      assigned_resource_id: string | number | null;
+      started_at: Date | string;
+      ended_at: Date | string | null;
+    }>(
+      `SELECT id, status_id, assigned_resource_id, started_at, ended_at
        FROM ticket_state_history
-       WHERE ticket_id = $1::bigint AND ended_at IS NULL
-       ORDER BY started_at DESC
+       WHERE ticket_id = $1::bigint
+       ORDER BY started_at DESC, id DESC
        LIMIT 1`,
       [params.ticketId]
     );
 
-    if (openHistRes.rows.length > 0) {
-      const prev = openHistRes.rows[0];
-      const elapsedMins = businessMinutesBetween(new Date(prev.started_at), now, holidays);
+    const latestHist = latestHistRes.rows[0] ?? null;
+    const matchesLatest =
+      latestHist !== null &&
+      latestHist.status_id === params.statusId &&
+      toOptNum(latestHist.assigned_resource_id) === params.assignedResourceId;
+
+    if (!matchesLatest) {
+      const openHistRes = await client.query<{ id: string | number; started_at: Date | string }>(
+        `SELECT id, started_at
+         FROM ticket_state_history
+         WHERE ticket_id = $1::bigint AND ended_at IS NULL
+         ORDER BY started_at DESC, id DESC`,
+        [params.ticketId]
+      );
+
+      for (const prev of openHistRes.rows) {
+        const elapsedMins = businessMinutesBetween(new Date(prev.started_at), now, holidays);
+        await client.query(
+          `UPDATE ticket_state_history
+           SET ended_at = $1::timestamptz, business_minutes = $2::int
+           WHERE id = $3::bigint`,
+          [now.toISOString(), elapsedMins, toNum(prev.id)]
+        );
+      }
+
+      const isDoneState = DONE_STATUS_IDS.has(params.statusId);
       await client.query(
-        `UPDATE ticket_state_history
-         SET ended_at = $1::timestamptz, business_minutes = $2::int
-         WHERE id = $3::bigint`,
-        [now.toISOString(), elapsedMins, toNum(prev.id)]
+        `INSERT INTO ticket_state_history (ticket_id, status_id, assigned_resource_id, started_at, ended_at, business_minutes)
+         VALUES ($1::bigint, $2::int, $3::bigint, $4::timestamptz, $5::timestamptz, $6::int)`,
+        [
+          params.ticketId,
+          params.statusId,
+          params.assignedResourceId,
+          now.toISOString(),
+          isDoneState ? now.toISOString() : null,
+          isDoneState ? 0 : null,
+        ]
       );
     }
-
-    await client.query(
-      `INSERT INTO ticket_state_history (ticket_id, status_id, assigned_resource_id, started_at, ended_at, business_minutes)
-       VALUES ($1::bigint, $2::int, $3::bigint, $4::timestamptz, NULL, NULL)`,
-      [params.ticketId, params.statusId, params.assignedResourceId, now.toISOString()]
-    );
 
     const isDone = DONE_STATUS_IDS.has(params.statusId);
     await client.query(

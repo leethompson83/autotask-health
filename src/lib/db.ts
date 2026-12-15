@@ -442,6 +442,11 @@ const CONSTRAINT_SAFETY_DDL = `
   SET is_non_billable = FALSE
   WHERE is_non_billable IS NULL;
 
+  DELETE FROM service_call_tickets sct
+  WHERE NOT EXISTS (
+    SELECT 1 FROM service_calls sc WHERE sc.id = sct.service_call_id
+  );
+
   DO $$
   DECLARE
     col RECORD;
