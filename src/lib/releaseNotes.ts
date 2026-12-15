@@ -16,6 +16,51 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "v1.5.0",
+    date: "2026-12-15",
+    title: "Clickable KPI Filters, Sync & Schema Reliability, and Bug Reporting",
+    summary:
+      "Made Action Queue KPI cards interactive filters, added an in-app Report Bug form powered by Microsoft Graph email, and resolved Autotask pagination and production PostgreSQL sync edge cases.",
+    changes: [
+      {
+        category: "Feature",
+        summary: "Added interactive KPI filter cards on the Daily Action Queue.",
+        detail:
+          "Clicking Shown Tickets, Stale Now, Schedule Drift, Keep-Alive Loops, or Waiting Time Entries toggles filtering directly on the queue with active-state indicators.",
+      },
+      {
+        category: "Feature",
+        summary: "Added an in-app Report Bug form emailed via Microsoft Graph.",
+        detail:
+          "Users can submit bug reports from the header or directly from any Ticket Timeline drawer (auto-filling the ticket number), delivered to lthompson@cpointcc.com through the server's Microsoft Graph mail connection.",
+      },
+      {
+        category: "Fix",
+        summary: "Fixed Autotask REST API HTTP 405 errors on paginated Companies and Tickets queries.",
+        detail:
+          "Normalized AUTOTASK_BASE_URL without doubling /atservicesrest or /v1.0 segments, switched POST /query pagination nextPageUrl calls to POST with the JSON filter payload (with automatic 405 verb fallback), and added sanitized method/endpoint/status failure logging.",
+      },
+      {
+        category: "Fix",
+        summary: "Ensured live Autotask status changes and 0-hour notes always refresh on the dashboard.",
+        detail:
+          "Every sync run now re-fetches all locally open tickets from Autotask alongside the incremental window, decouples HTTP fetches from DB transactions, and sets Cache-Control: no-store across dashboard API routes.",
+      },
+      {
+        category: "Fix",
+        summary: "Hardened PostgreSQL schema compatibility for existing production tables.",
+        detail:
+          "Moved sync cursor tracking to a dedicated app_sync_state table, explicitly populated tickets.updated_locally_at and time_entries.is_non_billable on upserts, added idempotent column and default migrations in ensureSchema(), and enhanced query error diagnostics.",
+      },
+      {
+        category: "Fix",
+        summary: "Fixed ServiceCallTickets foreign key ordering and deduplicated ticket state history.",
+        detail:
+          "Parent ServiceCalls now upsert before service_call_tickets with existence checks and orphan cleanup, and identical consecutive status/owner entries are prevented on write and collapsed in timelines and time-in-status calculations.",
+      },
+    ],
+  },
+  {
     version: "v1.4.0",
     date: "2026-12-14",
     title: "Rules & Flags Reference and Release Notes",

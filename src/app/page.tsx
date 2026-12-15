@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { BugReportModal } from "@/components/BugReportModal";
 import { ReleaseNotesSection } from "@/components/ReleaseNotesSection";
 import { RulesReferenceSection } from "@/components/RulesReferenceSection";
 
@@ -142,9 +143,16 @@ export default function DashboardPage() {
   const [techs, setTechs] = useState<TechScorecard[]>([]);
   const [loading, setLoading] = useState(false);
 
-  // Drawer
+  // Drawer & Bug Report Modal
   const [selectedTimeline, setSelectedTimeline] = useState<TicketTimeline | null>(null);
   const [drawerLoading, setDrawerLoading] = useState(false);
+  const [bugModalOpen, setBugModalOpen] = useState(false);
+  const [bugDefaultTicket, setBugDefaultTicket] = useState("");
+
+  function openBugModal(ticketNum = "") {
+    setBugDefaultTicket(ticketNum);
+    setBugModalOpen(true);
+  }
 
   useEffect(() => {
     fetch("/api/filters", { cache: "no-store" })
@@ -276,6 +284,13 @@ export default function DashboardPage() {
                 {label}
               </button>
             ))}
+            <button
+              type="button"
+              onClick={() => openBugModal("")}
+              className="whitespace-nowrap shrink-0 rounded-md border border-slate-600 bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-200 transition hover:border-slate-400 hover:bg-slate-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+            >
+              Report Bug
+            </button>
           </nav>
         </div>
       </header>
@@ -756,12 +771,22 @@ export default function DashboardPage() {
                       First Response: <strong>{selectedTimeline.first_response_biz_hrs !== null ? `${selectedTimeline.first_response_biz_hrs} biz hrs` : "None yet"}</strong>
                     </p>
                   </div>
-                  <button
-                    onClick={() => setSelectedTimeline(null)}
-                    className="rounded border px-2.5 py-1 text-sm hover:bg-slate-100"
-                  >
-                    Close
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => openBugModal(selectedTimeline.ticket_number)}
+                      className="whitespace-nowrap rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      Report Bug
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTimeline(null)}
+                      className="rounded border border-slate-300 px-2.5 py-1 text-sm hover:bg-slate-100"
+                    >
+                      Close
+                    </button>
+                  </div>
                 </div>
 
                 {(selectedTimeline.flags ?? []).length > 0 && (
@@ -807,6 +832,22 @@ export default function DashboardPage() {
           </div>
         </div>
       )}
+      <BugReportModal
+        open={bugModalOpen}
+        onClose={() => setBugModalOpen(false)}
+        defaultTicketNumber={bugDefaultTicket}
+        pageContext={
+          tab === "queue"
+            ? "Daily Action Queue"
+            : tab === "department"
+            ? "Department Scorecard"
+            : tab === "technicians"
+            ? "Technician Scorecard"
+            : tab === "rules"
+            ? "Rules & Flags"
+            : "Release Notes"
+        }
+      />
     </div>
   );
 }
