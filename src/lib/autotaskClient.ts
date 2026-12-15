@@ -154,7 +154,23 @@ export class AutotaskClient {
           }
         }
 
-        throw new Error(`Autotask API request failed with HTTP ${res.status}`);
+        let apiErrorDetail = "";
+        try {
+          const errText = await res.text();
+          if (errText) {
+            const parsed = JSON.parse(errText) as { errors?: unknown };
+            if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
+              apiErrorDetail = `: ${parsed.errors
+                .map((e) => String(e))
+                .join("; ")
+                .slice(0, 180)}`;
+            }
+          }
+        } catch {
+          // ignore unparseable error body
+        }
+
+        throw new Error(`Autotask API request failed with HTTP ${res.status}${apiErrorDetail}`);
       } catch (err) {
         if (attempt < MAX_RETRIES && !(err instanceof Error && err.message.includes("HTTP 4"))) {
           const backoffMs = Math.min(1000 * Math.pow(2, attempt) + Math.floor(Math.random() * 400), 15_000);

@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getActionQueue } from "@/lib/metricsService";
 
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+
 function parseOptionalInt(val: string | null): number | null {
   if (!val) return null;
   const n = Number(val);
@@ -22,7 +25,9 @@ export async function GET(req: NextRequest) {
       onlyFlagged,
     });
 
-    return NextResponse.json(rows);
+    return NextResponse.json(rows, {
+      headers: { "Cache-Control": "no-store, max-age=0" },
+    });
   } catch {
     return NextResponse.json({ error: "Failed to load action queue" }, { status: 503 });
   }

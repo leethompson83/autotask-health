@@ -147,7 +147,7 @@ export default function DashboardPage() {
   const [drawerLoading, setDrawerLoading] = useState(false);
 
   useEffect(() => {
-    fetch("/api/filters")
+    fetch("/api/filters", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d && typeof d === "object") {
@@ -170,7 +170,7 @@ export default function DashboardPage() {
     if (queueId) params.set("queue_id", queueId);
     if (statusId) params.set("status_id", statusId);
 
-    fetch(`/api/action-queue?${params.toString()}`)
+    fetch(`/api/action-queue?${params.toString()}`, { cache: "no-store" })
       .then((r) => r.json())
       .then((data) => setQueueRows(Array.isArray(data) ? data : []))
       .finally(() => setLoading(false));
@@ -179,13 +179,13 @@ export default function DashboardPage() {
   useEffect(() => {
     if (tab === "department") {
       setLoading(true);
-      fetch(`/api/scorecards/department?days=${days}`)
+      fetch(`/api/scorecards/department?days=${days}`, { cache: "no-store" })
         .then((r) => r.json())
         .then(setDept)
         .finally(() => setLoading(false));
     } else if (tab === "technicians") {
       setLoading(true);
-      fetch(`/api/scorecards/technicians?days=${days}`)
+      fetch(`/api/scorecards/technicians?days=${days}`, { cache: "no-store" })
         .then((r) => r.json())
         .then((data) => setTechs(Array.isArray(data) ? data : []))
         .finally(() => setLoading(false));
@@ -239,7 +239,7 @@ export default function DashboardPage() {
   async function openTimeline(ticketId: number) {
     setDrawerLoading(true);
     try {
-      const resp = await fetch(`/api/tickets/${ticketId}/timeline`);
+      const resp = await fetch(`/api/tickets/${ticketId}/timeline`, { cache: "no-store" });
       if (resp.ok) setSelectedTimeline(await resp.json());
     } finally {
       setDrawerLoading(false);

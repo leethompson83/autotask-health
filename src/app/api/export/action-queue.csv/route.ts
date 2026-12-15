@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getActionQueue, toCsv } from "@/lib/metricsService";
 
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+
 export async function GET(req: NextRequest) {
   try {
     const onlyFlaggedParam = req.nextUrl.searchParams.get("only_flagged");
@@ -26,6 +29,7 @@ export async function GET(req: NextRequest) {
       headers: {
         "Content-Type": "text/csv; charset=utf-8",
         "Content-Disposition": "attachment; filename=daily_action_queue.csv",
+        "Cache-Control": "no-store, max-age=0",
       },
     });
   } catch {

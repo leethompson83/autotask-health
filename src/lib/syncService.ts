@@ -167,14 +167,20 @@ export async function getSyncStatus(): Promise<SyncStatusInfo> {
   };
 }
 
-async function upsertPicklists(client: PoolClient, autotask: AutotaskClient): Promise<{
+async function syncPicklists(autotask: AutotaskClient): Promise<{
   count: number;
   excludedQueueIds: Set<number>;
 }> {
   const fields = await autotask.getEntityFields("Tickets");
   const excludedCfg = parseExcludedQueuesConfig();
   const excludedQueueIds = new Set<number>(excludedCfg.ids);
-  let count = 0;
+  const rowsToWrite: {
+    fieldName: string;
+    valueId: number;
+    label: string;
+    isActive: boolean;
+    statusBucket: string | null;
+  }[] = [];
 
   for (const field of fields) {
     if (field.name !== "status" && field.name !== "queueID" && field.name !== "priority") {
@@ -190,82 +196,106 @@ async function upsertPicklists(client: PoolClient, autotask: AutotaskClient): Pr
       if (field.name === "queueID" && excludedCfg.names.has(label.toLowerCase())) {
         excludedQueueIds.add(valueId);
       }
-
-      await client.query(
-        `INSERT INTO autotask_picklists (entity_name, field_name, value_id, label, is_active, status_bucket)
-         VALUES ($1, $2, $3::bigint, $4, $5::boolean, $6)
-         ON CONFLICT (entity_name, field_name, value_id)
-         DO UPDATE SET
-           label = EXCLUDED.label,
-           is_active = EXCLUDED.is_active,
-           status_bucket = COALESCE(EXCLUDED.status_bucket, autotask_picklists.status_bucket)`,
-        ["Tickets", field.name, valueId, label, isActive, statusBucket]
-      );
-      count++;
+      rowsToWrite.push({ fieldName: field.name, valueId, label, isActive, statusBucket });
     }
   }
+
+  let count = 0;
+  await withTransaction(async (client) => {
+    for (const row of rowsToWrite) {
+      const existing = await client.query<{ id: string | number }>(
+        `SELECT id FROM autotask_picklists
+         WHERE entity_name = $1 AND field_name = $2 AND value_id = $3::bigint
+         LIMIT 1`,
+        ["Tickets", row.fieldName, row.valueId]
+      );
+      if (existing.rows.length > 0) {
+        await client.query(
+          `UPDATE autotask_picklists
+           SET label = $1,
+               is_active = $2::boolean,
+               status_bucket = COALESCE($3, status_bucket)
+           WHERE id = $4::bigint`,
+          [row.label, row.isActive, row.statusBucket, Number(existing.rows[0].id)]
+        );
+      } else {
+        await client.query(
+          `INSERT INTO autotask_picklists (entity_name, field_name, value_id, label, is_active, status_bucket)
+           VALUES ($1, $2, $3::bigint, $4, $5::boolean, $6)`,
+          ["Tickets", row.fieldName, row.valueId, row.label, row.isActive, row.statusBucket]
+        );
+      }
+      count++;
+    }
+  });
 
   return { count, excludedQueueIds };
 }
 
-async function upsertResources(client: PoolClient, autotask: AutotaskClient): Promise<number> {
+async function syncResources(autotask: AutotaskClient): Promise<number> {
   const items = await autotask.queryAll<Record<string, unknown>>("Resources", [
     { op: "gte", field: "id", value: 0 },
   ]);
 
   let count = 0;
-  for (const item of items) {
-    const id = toInt(item.id);
-    if (id === null) continue;
-    const firstName = typeof item.firstName === "string" ? item.firstName.trim() : null;
-    const lastName = typeof item.lastName === "string" ? item.lastName.trim() : null;
-    const isActive = item.isActive !== false;
-    const isSystemAccount =
-      SYSTEM_RESOURCE_IDS.has(id) ||
-      item.resourceType === "API User" ||
-      (firstName ?? "").toLowerCase().includes("autotask");
+  await withTransaction(async (client) => {
+    for (const item of items) {
+      const id = toInt(item.id);
+      if (id === null) continue;
+      const firstName = typeof item.firstName === "string" ? item.firstName.trim() : null;
+      const lastName = typeof item.lastName === "string" ? item.lastName.trim() : null;
+      const isActive = item.isActive !== false;
+      const isSystemAccount =
+        SYSTEM_RESOURCE_IDS.has(id) ||
+        item.resourceType === "API User" ||
+        (firstName ?? "").toLowerCase().includes("autotask");
 
-    await client.query(
-      `INSERT INTO resources (id, first_name, last_name, is_active, is_system_account)
-       VALUES ($1::bigint, $2, $3, $4::boolean, $5::boolean)
-       ON CONFLICT (id)
-       DO UPDATE SET
-         first_name = EXCLUDED.first_name,
-         last_name = EXCLUDED.last_name,
-         is_active = EXCLUDED.is_active,
-         is_system_account = EXCLUDED.is_system_account`,
-      [id, firstName, lastName, isActive, isSystemAccount]
-    );
-    count++;
-  }
+      await client.query(
+        `INSERT INTO resources (id, first_name, last_name, is_active, is_system_account)
+         VALUES ($1::bigint, $2, $3, $4::boolean, $5::boolean)
+         ON CONFLICT (id)
+         DO UPDATE SET
+           first_name = EXCLUDED.first_name,
+           last_name = EXCLUDED.last_name,
+           is_active = EXCLUDED.is_active,
+           is_system_account = EXCLUDED.is_system_account`,
+        [id, firstName, lastName, isActive, isSystemAccount]
+      );
+      count++;
+    }
+  });
   return count;
 }
 
-async function upsertCompanies(client: PoolClient, autotask: AutotaskClient): Promise<number> {
+async function syncCompanies(autotask: AutotaskClient): Promise<number> {
   const items = await autotask.queryAll<Record<string, unknown>>("Companies", [
     { op: "gte", field: "id", value: 0 },
   ]);
 
   let count = 0;
-  for (const item of items) {
-    const id = toInt(item.id);
-    if (id === null) continue;
-    const name =
-      typeof item.companyName === "string" && item.companyName.trim()
-        ? item.companyName.trim()
-        : `Company ${id}`;
-    const isActive = item.isActive !== false;
+  for (const chunk of chunkArray(items, 250)) {
+    await withTransaction(async (client) => {
+      for (const item of chunk) {
+        const id = toInt(item.id);
+        if (id === null) continue;
+        const name =
+          typeof item.companyName === "string" && item.companyName.trim()
+            ? item.companyName.trim()
+            : `Company ${id}`;
+        const isActive = item.isActive !== false;
 
-    await client.query(
-      `INSERT INTO companies (id, company_name, is_active)
-       VALUES ($1::bigint, $2, $3::boolean)
-       ON CONFLICT (id)
-       DO UPDATE SET
-         company_name = EXCLUDED.company_name,
-         is_active = EXCLUDED.is_active`,
-      [id, name, isActive]
-    );
-    count++;
+        await client.query(
+          `INSERT INTO companies (id, company_name, is_active)
+           VALUES ($1::bigint, $2, $3::boolean)
+           ON CONFLICT (id)
+           DO UPDATE SET
+             company_name = EXCLUDED.company_name,
+             is_active = EXCLUDED.is_active`,
+          [id, name, isActive]
+        );
+        count++;
+      }
+    });
   }
   return count;
 }
@@ -375,8 +405,10 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
 
   globalThis.__autotaskSyncRunning = true;
   const startedAt = new Date();
+  let currentStage = "init";
 
   try {
+    currentStage = "schema";
     await ensureSchema();
     const prevState = await fetchSyncStateRow();
 
@@ -387,6 +419,7 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
       startedAt.getTime() - new Date(prevState.last_reference_refresh_at).getTime() >= 20 * 3600_000;
     const includeReferences = options.includeReferences ?? (mode === "full" || needsDailyRef);
 
+    currentStage = "autotask_zone";
     const autotask = new AutotaskClient(config);
     await autotask.resolveBaseUrl();
 
@@ -406,31 +439,71 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
 
     const excludedCfg = parseExcludedQueuesConfig();
     let excludedQueueIds = new Set<number>(excludedCfg.ids);
+    let referenceRefreshSucceeded = false;
 
-    // 1. Reference tables (picklists, resources, companies)
+    // 1. Reference tables (isolated so a transient reference refresh issue never blocks ticket sync)
     if (includeReferences) {
-      await withTransaction(async (client) => {
-        const pickRes = await upsertPicklists(client, autotask);
+      let picklistsOk = false;
+      let resourcesOk = false;
+      let companiesOk = false;
+
+      try {
+        currentStage = "picklists";
+        const pickRes = await syncPicklists(autotask);
         counts.picklists = pickRes.count;
         excludedQueueIds = pickRes.excludedQueueIds;
-        counts.resources = await upsertResources(client, autotask);
-        counts.companies = await upsertCompanies(client, autotask);
-      });
-    } else {
-      // Load excluded queue IDs from existing picklist labels too
-      const qRes = await queryPg<{ value_id: string | number; label: string }>(
-        `SELECT value_id, label
-         FROM autotask_picklists
-         WHERE entity_name = 'Tickets' AND field_name = 'queueID'`
-      );
-      for (const q of qRes.rows) {
-        if (excludedCfg.names.has(q.label.trim().toLowerCase())) {
-          excludedQueueIds.add(Number(q.value_id));
+        picklistsOk = true;
+      } catch (refErr) {
+        console.warn(
+          `[sync] Picklists refresh skipped: ${refErr instanceof Error ? refErr.message.slice(0, 120) : "unknown"}`
+        );
+      }
+
+      try {
+        currentStage = "resources";
+        counts.resources = await syncResources(autotask);
+        resourcesOk = true;
+      } catch (refErr) {
+        console.warn(
+          `[sync] Resources refresh skipped: ${refErr instanceof Error ? refErr.message.slice(0, 120) : "unknown"}`
+        );
+      }
+
+      try {
+        currentStage = "companies";
+        counts.companies = await syncCompanies(autotask);
+        companiesOk = true;
+      } catch (refErr) {
+        console.warn(
+          `[sync] Companies refresh skipped: ${refErr instanceof Error ? refErr.message.slice(0, 120) : "unknown"}`
+        );
+      }
+
+      referenceRefreshSucceeded = picklistsOk && resourcesOk && companiesOk;
+    }
+
+    if (!includeReferences || counts.picklists === 0) {
+      try {
+        const qRes = await queryPg<{ value_id: string | number; label: string }>(
+          `SELECT value_id, label
+           FROM autotask_picklists
+           WHERE entity_name = 'Tickets' AND field_name = 'queueID'`
+        );
+        for (const q of qRes.rows) {
+          if (excludedCfg.names.has(q.label.trim().toLowerCase())) {
+            excludedQueueIds.add(Number(q.value_id));
+          }
         }
+      } catch {
+        // fallback to default excluded queue IDs
       }
     }
 
-    // 2. Fetch Tickets (incremental or full window)
+    // 2. Fetch Tickets:
+    //    (a) Incremental/full window query
+    //    (b) All currently-open tickets stored in PostgreSQL so status/note/SC changes on
+    //        any dashboard ticket are ALWAYS picked up even if missed by lastActivityDate
+    currentStage = "tickets_fetch";
     const lookbackIso =
       mode === "incremental" && prevState?.last_synced_at
         ? new Date(new Date(prevState.last_synced_at).getTime() - 10 * 60_000).toISOString()
@@ -460,12 +533,33 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
       }
     }
 
+    // Always refresh all currently-open tickets in local PostgreSQL (catches status transitions,
+    // closures, or edits made during downtime / outside the incremental cursor)
+    const localOpenRes = await queryPg<{ id: string | number }>(
+      `SELECT id FROM tickets WHERE NOT (status_id = ANY($1::int[]))`,
+      [[...DONE_STATUS_IDS]]
+    );
+    const missingOpenIds = localOpenRes.rows
+      .map((r) => Number(r.id))
+      .filter((id) => Number.isFinite(id) && !rawTicketsMap.has(id));
+
+    for (const idChunk of chunkArray(missingOpenIds, 50)) {
+      const refreshedOpen = await autotask.queryAll<Record<string, unknown>>("Tickets", [
+        { op: "in", field: "id", value: idChunk },
+      ]);
+      for (const t of refreshedOpen) {
+        const id = toInt(t.id);
+        if (id !== null) rawTicketsMap.set(id, t);
+      }
+    }
+
     const filteredTickets = [...rawTicketsMap.values()].filter((t) => {
       const qid = toInt(t.queueID);
       return qid === null || !excludedQueueIds.has(qid);
     });
 
     const syncedTicketIds: number[] = [];
+    currentStage = "tickets_upsert";
 
     // 3. Upsert Tickets & maintain ticket_state_history
     await withTransaction(async (client) => {
@@ -577,8 +671,9 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
       }
     });
 
-    // 4. Fetch & Upsert TicketNotes, TimeEntries, and ServiceCallTickets for synced tickets in chunks
-    const ticketIdChunks = chunkArray(syncedTicketIds, 100);
+    // 4. Fetch & Upsert TicketNotes, TimeEntries, and ServiceCallTickets for synced tickets in chunks of 50
+    currentStage = "ticket_children";
+    const ticketIdChunks = chunkArray(syncedTicketIds, 50);
     const serviceCallIds = new Set<number>();
 
     for (const idChunk of ticketIdChunks) {
@@ -661,8 +756,11 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
           serviceCallIds.add(scId);
           await client.query(
             `INSERT INTO service_call_tickets (service_call_id, ticket_id)
-             VALUES ($1::bigint, $2::bigint)
-             ON CONFLICT (service_call_id, ticket_id) DO NOTHING`,
+             SELECT $1::bigint, $2::bigint
+             WHERE NOT EXISTS (
+               SELECT 1 FROM service_call_tickets
+               WHERE service_call_id = $1::bigint AND ticket_id = $2::bigint
+             )`,
             [scId, ticketId]
           );
           counts.service_call_tickets++;
@@ -671,7 +769,8 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
     }
 
     // 5. Fetch & Upsert ServiceCalls referenced by synced tickets
-    for (const scChunk of chunkArray([...serviceCallIds], 100)) {
+    currentStage = "service_calls";
+    for (const scChunk of chunkArray([...serviceCallIds], 50)) {
       const scItems = await autotask.queryAll<Record<string, unknown>>("ServiceCalls", [
         { op: "in", field: "id", value: scChunk },
       ]);
@@ -705,6 +804,7 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
     }
 
     // 6. Compute First Response business minutes for synced tickets missing it
+    currentStage = "first_responses";
     await withTransaction(async (client) => {
       const holidays = await fetchHolidaysWithClient(client);
       counts.first_responses_computed = await computeMissingFirstResponses(
@@ -716,10 +816,12 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
 
     // 7. Optional nightly closeout snapshot persistence
     if (options.runSnapshots) {
+      currentStage = "snapshots";
       const snap = await persistDailySnapshotsToPg();
       counts.snapshots_persisted = snap.persisted_count;
     }
 
+    currentStage = "complete";
     const finishedAt = new Date();
     const result: SyncResult = {
       status: "ok",
@@ -730,6 +832,7 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
       counts,
     };
 
+    // Store startedAt as last_synced_at cursor so edits occurring mid-sync are never skipped
     await queryPg(
       `INSERT INTO sync_state (sync_key, last_synced_at, last_reference_refresh_at, last_status, last_summary, updated_at)
        VALUES ($1, $2::timestamptz, $3::timestamptz, $4, $5::jsonb, NOW())
@@ -742,8 +845,8 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
          updated_at = NOW()`,
       [
         SYNC_KEY,
-        finishedAt.toISOString(),
-        includeReferences ? finishedAt.toISOString() : null,
+        startedAt.toISOString(),
+        referenceRefreshSucceeded ? finishedAt.toISOString() : null,
         "ok",
         JSON.stringify(result),
       ]
@@ -751,18 +854,32 @@ export async function runAutotaskSync(options: SyncOptions = {}): Promise<SyncRe
 
     return result;
   } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : "Unexpected sync error";
+    const causeCode = (err as { cause?: { code?: string }; code?: string })?.cause?.code ??
+      (err as { code?: string })?.code;
+    const safeError = causeCode ? `${rawMsg} (code=${causeCode})` : rawMsg.slice(0, 200);
+    const errorSummary = {
+      status: "error",
+      stage: currentStage,
+      failed_at: new Date().toISOString(),
+      error: safeError,
+    };
     try {
       await queryPg(
-        `INSERT INTO sync_state (sync_key, last_status, updated_at)
-         VALUES ($1, $2, NOW())
+        `INSERT INTO sync_state (sync_key, last_status, last_summary, updated_at)
+         VALUES ($1, $2, $3::jsonb, NOW())
          ON CONFLICT (sync_key)
-         DO UPDATE SET last_status = EXCLUDED.last_status, updated_at = NOW()`,
-        [SYNC_KEY, "error"]
+         DO UPDATE SET
+           last_status = EXCLUDED.last_status,
+           last_summary = EXCLUDED.last_summary,
+           updated_at = NOW()`,
+        [SYNC_KEY, "error", JSON.stringify(errorSummary)]
       );
     } catch {
       // ignore state update failure
     }
-    throw err;
+    const wrapped = new Error(`[stage=${currentStage}] ${safeError}`);
+    throw wrapped;
   } finally {
     globalThis.__autotaskSyncRunning = false;
   }

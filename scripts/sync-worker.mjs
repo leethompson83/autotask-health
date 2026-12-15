@@ -158,10 +158,12 @@ async function triggerSync(payload) {
   }
 
   if (!res.ok) {
-    const errMsg =
+    const baseErr =
       (json && typeof json.error === "string" && json.error) ||
       `HTTP ${res.status}`;
-    return { ok: false, status: res.status, error: errMsg };
+    const stageSuffix =
+      json && typeof json.stage === "string" && json.stage ? ` (stage=${json.stage})` : "";
+    return { ok: false, status: res.status, error: `${baseErr}${stageSuffix}` };
   }
 
   return { ok: true, status: res.status, data: json };

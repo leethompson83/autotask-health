@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getTechnicianScorecard, toCsv } from "@/lib/metricsService";
 
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+
 export async function GET(req: NextRequest) {
   try {
     const raw = Number(req.nextUrl.searchParams.get("days") ?? "30");
@@ -14,6 +17,7 @@ export async function GET(req: NextRequest) {
       headers: {
         "Content-Type": "text/csv; charset=utf-8",
         "Content-Disposition": `attachment; filename=technician_scorecard_${days}d.csv`,
+        "Cache-Control": "no-store, max-age=0",
       },
     });
   } catch {

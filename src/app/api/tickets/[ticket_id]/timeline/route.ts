@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getTicketTimeline } from "@/lib/metricsService";
 
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+
 export async function GET(
   _req: NextRequest,
   context: { params: Promise<{ ticket_id: string }> }
@@ -15,7 +18,9 @@ export async function GET(
     if (!data) {
       return NextResponse.json({ detail: "Ticket not found" }, { status: 404 });
     }
-    return NextResponse.json(data);
+    return NextResponse.json(data, {
+      headers: { "Cache-Control": "no-store, max-age=0" },
+    });
   } catch {
     return NextResponse.json({ error: "Failed to load ticket timeline" }, { status: 503 });
   }

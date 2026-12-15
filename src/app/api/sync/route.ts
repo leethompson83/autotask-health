@@ -25,7 +25,9 @@ function verifyBearerSecret(authHeader: string | null, expectedSecret: string): 
 export async function GET() {
   try {
     const status = await getSyncStatus();
-    return NextResponse.json(status);
+    return NextResponse.json(status, {
+      headers: { "Cache-Control": "no-store, max-age=0" },
+    });
   } catch (err) {
     const code = (err as { code?: string })?.code ?? "UNKNOWN";
     console.warn(`[api/sync] Failed to fetch sync status (code=${code})`);
@@ -111,7 +113,10 @@ export async function POST(request: Request) {
 
   try {
     const result = await runAutotaskSync(options);
-    return NextResponse.json(result, { status: 200 });
+    return NextResponse.json(result, {
+      status: 200,
+      headers: { "Cache-Control": "no-store, max-age=0" },
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : "UNKNOWN_ERROR";
 
@@ -134,11 +139,11 @@ export async function POST(request: Request) {
       );
     }
 
-    const code = (err as { code?: string })?.code;
-    const safeDetail = code ? `code=${code}` : message.slice(0, 120);
-    console.warn(`[api/sync] Autotask sync failed (${safeDetail})`);
+    const stageMatch = message.match(/^\[stage=([a-z_]+)\]/);
+    const stage = stageMatch ? stageMatch[1] : "unknown";
+    console.warn(`[api/sync] Autotask sync failed (${message.slice(0, 180)})`);
     return NextResponse.json(
-      { error: "Autotask sync failed" },
+      { error: "Autotask sync failed", stage },
       { status: 502 }
     );
   }
